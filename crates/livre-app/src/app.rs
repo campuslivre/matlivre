@@ -2219,7 +2219,12 @@ impl App {
         let skin = self.skin.clone();
         let live = self.tab().kind == Kind::Live;
         let dark = skin.dark;
-        let width = if m == Menu::Insert { 300.0 } else { 240.0 };
+        let width: f32;
+        match m {
+            Menu::Save => width = 300.0,
+            Menu::New if i18n::lang() == Lang::Ja => width = 300.0, 
+            _ => {width = if m == Menu::Insert { 300.0 } else { 240.0 }},
+        }
         let width = if m == Menu::Language { 200.0 } else { width };
         let pos = match m {
             Menu::More => pos2(anchor.right() - width, anchor.top() + 36.0),
