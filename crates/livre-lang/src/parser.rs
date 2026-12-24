@@ -9,7 +9,7 @@ use crate::lexer::{tokenize, Kw, Tok, Token};
 pub fn parse(src: &str) -> Result<Program, LangError> {
     let toks = tokenize(src)?;
     let mut p = Parser { toks, pos: 0, index_depth: 0, anon_depth: 0 };
-    p.program()
+    p.program().map_err(|e| p.locate(e))
 }
 
 /// Parses a single expression (property defaults, `str2func`).
@@ -46,6 +46,15 @@ impl Parser {
 
     fn line(&self) -> usize {
         self.toks[self.pos].line
+    }
+
+    /// Gives a syntax error its column: that of the token the parser stopped at or, when the
+    /// error is about an earlier line, that of the line's first token.
+    fn locate(&self, e: LangError) -> LangError {
+        let here = &self.toks[self.pos];
+        let token = if here.line == e.line { Some(here) } else { self.toks.iter().find(|t| t.line == e.line) };
+        let column = token.map_or(0, |t| t.column);
+        e.at_column(column)
     }
 
     fn bump(&mut self) -> Tok {
@@ -144,6 +153,8 @@ impl Parser {
         }
         let mut name = match self.bump() {
             Tok::Ident(n) => n,
+            // `function n = end(obj, k, m)`: the method that gives `end` its meaning.
+            Tok::Kw(Kw::End) => "end".into(),
             _ => return Err(self.unexpected("function name")),
         };
         // Property accessors: `get.Name` / `set.Name`.

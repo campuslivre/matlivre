@@ -150,3 +150,129 @@ fn a_number_after_a_function_name_is_a_command_argument() {
     let files = [("lib/words.m", "function words(varargin)\nfprintf('[%s]', varargin{:}); fprintf('\\n')\nend\n")];
     assert_eq!(run("command", &files, "addpath('{DIR}/lib')\nwords 1950Q2 to 2049Q4 do y(t) = y(t-1)\n"), "[1950Q2][to][2049Q4][do][y(t)][=][y(t-1)]\n");
 }
+
+// ---- classes -----------------------------------------------------------------------------
+
+const HOLDER: &[(&str, &str)] = &[
+    (
+        "@holder/holder.m",
+        "classdef holder\nproperties\ndata\nname\nend\nmethods\nfunction b = holder(d, n)\nb.data = d; b.name = n;\nend\nend\nend\n",
+    ),
+    (
+        "@holder/subsref.m",
+        "function v = subsref(b, s)\nswitch s(1).type\ncase '()'\nv = holder(b.data(s(1).subs{:}), b.name);\ncase '{}'\nv = ['item ' s(1).subs{1}];\nreturn\ncase '.'\nif strcmp(s(1).subs, 'twice'), v = twice(b); else, v = b.(s(1).subs); end\nend\nif numel(s) > 1, v = subsref(v, s(2:end)); end\nend\n",
+    ),
+    ("@holder/subsasgn.m", "function b = subsasgn(b, s, v)\nif strcmp(s(1).type, '{}'), b.name = [s(1).subs{1} '=' num2str(v)];\nelseif numel(s) > 1, b.name = s(1).subs;\nelse, b = builtin('subsasgn', b, s, v); end\nend\n"),
+    ("@holder/end.m", "function n = end(b, k, m)\nn = numel(b.data);\nend\n"),
+    ("@holder/horzcat.m", "function c = horzcat(a, b)\nc = holder([a.data b.data], [a.name b.name]);\nend\n"),
+    ("@holder/vertcat.m", "function c = vertcat(a, b)\nc = holder([a.data; b.data], [a.name '/' b.name]);\nend\n"),
+    ("@holder/colon.m", "function c = colon(a, b)\nc = sprintf('%s to %s', a.name, b.name);\nend\n"),
+    ("@holder/isempty.m", "function r = isempty(b)\nr = isempty(b.data);\nend\n"),
+    ("@holder/private/helper.m", "function r = helper(x)\nr = 2*x;\nend\n"),
+    ("@holder/twice.m", "function c = twice(b)\nc = holder(helper(b.data), b.name);\nend\n"),
+];
+
+#[test]
+fn class_folders_hold_methods_in_their_own_files() {
+    // dseries and dates, which hold Dynare's data and results, are written this way.
+    let src = "b = holder([1 2 3], 'b'); disp(isempty(b)), disp(isempty(holder([], 'e')))\n\
+               c = twice(b); disp(c.data), d = b.twice; disp(d.data)";
+    assert_eq!(run("classfolder", HOLDER, src), "   0\n   1\n     2     4     6\n     2     4     6\n");
+}
+
+#[test]
+fn classes_overload_every_kind_of_indexing() {
+    let src = "b = holder([10 20 30], 'b'); s.in = b;\n\
+        x = b(2:end); disp(x.data), disp(b{'x'}), disp(b.data(2)), disp(s.in{'y'}), disp(s.in.data(end))\n\
+        b{'k'} = 4; disp(b.name), b.data = [7 8]; disp(b.data)\n\
+        b.word(2) = 'x'; disp(b.name)\n\
+        s.in{'m'} = 1; disp(s.in.name)";
+    assert_eq!(run("indexing", HOLDER, src), "    20    30\nitem x\n    20\nitem y\n    30\nk=4\n     7     8\nword\nm=1\n");
+}
+
+#[test]
+fn classes_overload_concatenation_and_colon() {
+    let src = "a = holder([1 2], 'a'); b = holder([3 4], 'b');\n\
+        c = [a b]; disp(c.data), d = [a; b]; disp(d.name), disp(a:b)";
+    assert_eq!(run("concat", HOLDER, src), "     1     2     3     4\na/b\na to b\n");
+}
+
+// ---- functions and the search path ---------------------------------------------------------
+
+#[test]
+fn private_folders_serve_only_the_functions_next_to_them() {
+    let files = [
+        ("lib/outer.m", "function r = outer(x)\nh = @inner;\nr = [inner(x) h(x) cellfun(@inner, {x})];\nend\n"),
+        ("lib/private/inner.m", "function r = inner(x)\nr = deeper(x) + 1;\nend\n"),
+        ("lib/private/deeper.m", "function r = deeper(x)\nr = 10*x;\nend\n"),
+    ];
+    let src = "addpath('{DIR}/lib'); disp(outer(2))\ntry, deeper(1), catch, disp('hidden'), end";
+    assert_eq!(run("private", &files, src), "    21    21    21\nhidden\n");
+}
+
+#[test]
+fn a_file_with_a_syntax_error_says_so() {
+    // The column is that of the token that does not fit, or of the statement without its `end`.
+    let files = [
+        ("bad1.m", "function r = bad1(x)\nr = x +* 2;\nend\n"),
+        ("bad2.m", "r = 1;\nr = (x + 2;\n"),
+        ("bad3.m", "function r = bad3(x)\nif x\nr = 2;\n"),
+    ];
+    let src = "for n = {'bad1', 'bad2', 'bad3'}, try, feval(n{1}, 1), catch e, t = strsplit(e.message, newline); disp(t{1}), end, end";
+    assert_eq!(run("syntax", &files, src), "File: bad1.m Line: 2 Column: 8\nFile: bad2.m Line: 2 Column: 11\nFile: bad3.m Line: 2 Column: 1\n");
+}
+
+#[test]
+fn subscripts_of_overloaded_indexing_are_evaluated_once() {
+    let files = [
+        ("holder1.m", "classdef holder1\nproperties\nv = 7\nend\nmethods\nfunction varargout = subsref(o, S)\nvarargout{1} = builtin('subsref', o, S);\nend\nend\nend\n"),
+        ("calls.m", "function k = calls(k)\nglobal count\ncount = count + 1;\nend\n"),
+    ];
+    let src = "global count, count = 0; c = {holder1, struct('q', 5)};\n\
+        a = c{calls(1)}; disp(count), b = c{calls(1)}.v; disp([b count]), d = c{calls(2)}.q; disp([d count])";
+    assert_eq!(run("once", &files, src), "     1\n     7     2\n     5     3\n");
+}
+
+#[test]
+fn a_file_on_the_path_comes_before_the_builtin_of_its_name() {
+    // Dynare's hessian(f, x, step, ...) is numerical; the Symbolic one took its calls.
+    let files = [("lib/hessian.m", "function r = hessian(varargin)\nr = sprintf('mine %d', nargin);\nend\n")];
+    let src = "addpath('{DIR}/lib'); disp(hessian(1, 2, 3)); h = @hessian; disp(h(1)); disp(feval('hessian', 1, 2))\n\
+               rmpath('{DIR}/lib'); syms x; disp(char(hessian(x^2, x)))";
+    assert_eq!(run("override", &files, src), "mine 3\nmine 1\nmine 2\n2\n");
+}
+
+#[test]
+fn clear_reads_a_rewritten_function_again() {
+    // Dynare writes the model's functions again at every run, then clears them.
+    let src = "w = @(k) dlmwrite_text('{DIR}/+gen/value.m', k); w(1); rehash, a = gen.value();\n\
+        w(2); clear gen.value; b = gen.value(); w(3); clear('+gen/value'); c = gen.value();\n\
+        w(4); clear functions; d = gen.value(); disp([a b c d])";
+    let files = [
+        ("+gen/other.m", "function other()\nend\n"),
+        ("dlmwrite_text.m", "function dlmwrite_text(f, k)\nh = fopen(f, 'w'); fprintf(h, 'function r = value()\\nr = %d;\\nend\\n', k); fclose(h);\nend\n"),
+    ];
+    assert_eq!(run("clear", &files, src), "     1     2     3     4\n");
+}
+
+#[test]
+fn mfilename_dbstack_and_mexext() {
+    let files = [
+        ("lib/where.m", "function [a, b, c] = where()\na = mfilename; b = mfilename('fullpath'); c = local();\nend\nfunction c = local()\nc = mfilename;\nend\n"),
+        ("lib/calls.m", "function r = calls()\nr = level();\nend\nfunction r = level()\ns = dbstack; r = {s.name};\nend\n"),
+        ("lib/myscript.m", "scriptname = mfilename;\n"),
+    ];
+    let src = "addpath('{DIR}/lib'); [a, b, c] = where(); disp(a), disp(strcmp(b, fullfile('{DIR}/lib', 'where'))), disp(c)\n\
+        myscript; disp(scriptname)\n\
+        r = calls(); disp(r{1}), disp(r{2})\n\
+        disp(any(strcmp(mexext, {'mexa64', 'mexw64', 'mexmaci64', 'mexmaca64'})))";
+    assert_eq!(run("whoami", &files, src), "where\n   1\nwhere\nmyscript\nlevel\ncalls\n   1\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn folder_commands_take_absolute_unix_paths() {
+    let files = [("lib/found.m", "function found()\ndisp('found')\nend\n")];
+    let src = "addpath {DIR}/lib\nfound\naddpath {DIR}/lib -end\ncd = 6; x = cd /2; disp(x)";
+    assert_eq!(run("unixpath", &files, src), "found\n     3\n");
+}

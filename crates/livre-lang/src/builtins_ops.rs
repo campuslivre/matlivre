@@ -1272,7 +1272,11 @@ fn subsasgn(it: &mut Interpreter, a: &[Value], nargout: usize) -> Ret {
     let subs = parse_subs(&a[1])?;
     let mut t = Temps { names: Vec::new() };
     let base = t.put(it, a[0].clone());
-    let rhs = t.put(it, a[2].clone());
+    // subsasgn(A, S, []) deletes, as the statement with a literal `[]` does.
+    let rhs = match &a[2] {
+        Value::Num(m) if m.dims == [0, 0] && m.kind == Kind::Double => Expr::Matrix(Vec::new()),
+        v => Expr::Ident(t.put(it, v.clone())),
+    };
     let chain: Vec<Accessor> = subs
         .iter()
         .map(|s| match s {
@@ -1281,7 +1285,7 @@ fn subsasgn(it: &mut Interpreter, a: &[Value], nargout: usize) -> Ret {
             Sub::Dot(f) => Accessor::Field(f.clone()),
         })
         .collect();
-    let stmt = Stmt { kind: StmtKind::Assign { lhs: vec![LValue::Target { name: base.clone(), chain }], rhs: Expr::Ident(rhs), print: false, list: false }, line: 0 };
+    let stmt = Stmt { kind: StmtKind::Assign { lhs: vec![LValue::Target { name: base.clone(), chain }], rhs, print: false, list: false }, line: 0 };
     let r = it.exec_block(std::slice::from_ref(&stmt));
     let out = it.get_var(&base).cloned();
     t.clear(it);

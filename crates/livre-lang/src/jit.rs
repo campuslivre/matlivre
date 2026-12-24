@@ -1567,8 +1567,8 @@ impl Jit {
         if todo.is_empty() {
             return Ok(());
         }
-        // Declare first so functions can call each other (and themselves).
-        let mut declared = Vec::new();
+        // Check every function before declaring any: one left declared but not defined would
+        // make the next `finalize_definitions` fail.
         for (f, n) in &todo {
             if *n != f.params.len() || f.outputs.len() != 1 || f.params.iter().any(|p| p == "varargin" || p == "~") {
                 return reject(format!("function '{}' signature", f.name));
@@ -1576,6 +1576,10 @@ impl Jit {
             if !assigns_output(&f.body, &f.outputs[0]) {
                 return reject(format!("function '{}' may not assign its output", f.name));
             }
+        }
+        // Declare first so functions can call each other (and themselves).
+        let mut declared = Vec::new();
+        for (f, n) in &todo {
             let sig = self.fn_sig(*n);
             let name = self.fresh_name("f");
             let id = self.module.declare_function(&name, Linkage::Local, &sig).map_err(|e| Reject(e.to_string()))?;

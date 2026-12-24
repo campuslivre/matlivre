@@ -590,9 +590,7 @@ fn run(it: &Interpreter, plan: &Plan, root: usize, mode: Mode) -> Option<Value> 
             for p in parts {
                 idx.extend(p);
             }
-            // A row gives a row, anything else a column.
-            let d = if out_dims.len() == 2 && out_dims[0] == 1 { vec![1, total] } else { vec![total, 1] };
-            Some(Value::Num(Matrix::from_dims(d, idx)))
+            Some(Value::Num(crate::builtins::positions(&out_dims, idx)))
         }
     }
 }

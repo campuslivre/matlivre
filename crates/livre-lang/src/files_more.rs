@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 type R<T> = Result<T, LangError>;
 
-pub const NAMES: &[&str] = &["path", "matlabpath", "addpath", "rmpath", "restoredefaultpath", "rehash", "what", "fileattrib", "recycle", "toolboxdir"];
+pub const NAMES: &[&str] = &["path", "matlabpath", "addpath", "rmpath", "restoredefaultpath", "rehash", "what", "fileattrib", "recycle", "toolboxdir", "mexext"];
 
 const SEP: &str = if cfg!(windows) { ";" } else { ":" };
 
@@ -104,6 +104,17 @@ fn rmpath(it: &mut Interpreter, a: &[Value], nargout: usize) -> Ret {
 
 // ---- what --------------------------------------------------------------------------------------
 
+/// The extension of MEX files on this platform (`mexext`).
+const MEX_EXT: &str = if cfg!(windows) {
+    "mexw64"
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    "mexmaca64"
+} else if cfg!(target_os = "macos") {
+    "mexmaci64"
+} else {
+    "mexa64"
+};
+
 /// The folder `what` lists: a path, or a folder name found on the search path.
 fn resolve_folder(it: &Interpreter, name: Option<String>) -> R<PathBuf> {
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -119,7 +130,7 @@ fn resolve_folder(it: &Interpreter, name: Option<String>) -> R<PathBuf> {
 fn what(it: &mut Interpreter, a: &[Value], nargout: usize) -> Ret {
     let folder = resolve_folder(it, a.first().map(|v| v.text()).transpose()?)?;
     let mut groups: Vec<(&str, Vec<String>)> = ["m", "mlapp", "mlx", "mat", "mex", "mdl", "slx", "sfx", "p", "classes", "packages"].iter().map(|k| (*k, Vec::new())).collect();
-    let mex = if cfg!(windows) { "mexw64" } else if cfg!(target_os = "macos") { "mexmaca64" } else { "mexa64" };
+    let mex = MEX_EXT;
     let mut entries: Vec<_> = std::fs::read_dir(&folder).map_err(|e| LangError::new(format!("Unable to read folder: {e}"), 0))?.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
@@ -316,6 +327,7 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
             none()
         }
         "what" => what(it, a, nargout),
+        "mexext" => Ok(Some(vec![Value::chars(MEX_EXT)])),
         "fileattrib" => fileattrib(a, nargout),
         "recycle" => {
             let old = if RECYCLE.with(Cell::get) { "on" } else { "off" };

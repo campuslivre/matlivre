@@ -33,6 +33,15 @@ const NAMES: &[&str] = &[
     "mrdivide", "mldivide", "mpower", "eq", "ne", "lt", "le", "gt", "ge", "and", "or", "not", "xor", "colon", "isobject", "isstring",
 ];
 
+/// The result of `find`: a row for a row vector, else a column; `[]` for a zero scalar or `[]`.
+pub(crate) fn positions(dims: &[usize], data: Vec<f64>) -> Matrix {
+    match dims {
+        [1, 1] | [0, 0] if data.is_empty() => Matrix::zeros(0, 0),
+        [1, _] => Matrix::row(data),
+        _ => Matrix::col(data),
+    }
+}
+
 pub fn exists(name: &str) -> bool {
     all_names().contains(name)
 }
@@ -141,14 +150,17 @@ pub(crate) fn size_args(args: &[Value]) -> R<Dims> {
         0 => Ok(vec![1, 1]),
         1 => {
             let m = nums[0].as_matrix()?;
-            if m.numel() >= 2 {
+            if m.numel() == 0 {
+                Ok(vec![0, 0])
+            } else if m.numel() >= 2 {
                 Ok(nd::normalize(m.data.iter().map(|&x| dim(x)).collect::<R<_>>()?))
             } else {
                 let n = dim(nums[0].scalar()?)?;
                 Ok(vec![n, n])
             }
         }
-        _ => Ok(nd::normalize(nums.iter().map(|v| dim(v.scalar()?)).collect::<R<_>>()?)),
+        // An empty size is 0: zeros([], 3) is 0-by-3.
+        _ => Ok(nd::normalize(nums.iter().map(|v| if v.numel() == 0 { Ok(0) } else { dim(v.scalar()?) }).collect::<R<_>>()?)),
     }
 }
 
@@ -2496,7 +2508,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 } else {
                     m.data.chunks(CH).enumerate().flat_map(|(c, ch)| pick(c, ch)).collect()
                 };
-                return mat(if m.dims.len() == 2 && m.dims[0] == 1 { Matrix::row(data) } else { Matrix::col(data) });
+                return mat(positions(&m.dims, data));
             }
             let mut ix: Vec<usize> = (0..m.numel()).filter(|&i| m.data[i] != 0.0 || m.im_at(i) != 0.0).collect();
             if last {
@@ -2513,7 +2525,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 return Ok(Some(vec![Value::Num(Matrix::col(r)), Value::Num(Matrix::col(c)), Value::Num(vals)]));
             }
             let data: Vec<f64> = ix.iter().map(|&i| (i + 1) as f64).collect();
-            mat(if m.dims.len() == 2 && m.dims[0] == 1 { Matrix::row(data) } else { Matrix::col(data) })
+            mat(positions(&m.dims, data))
         }
         "diff" => {
             let m = m_arg(a, 0, name)?;
