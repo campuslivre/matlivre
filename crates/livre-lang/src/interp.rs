@@ -105,7 +105,10 @@ pub struct Interpreter {
     next_file: usize,
     /// The path of each loaded file, by file id.
     file_paths: HashMap<usize, PathBuf>,
-    path_scripts: HashMap<String, Rc<Program>>,
+    /// Script files read from the search path, with their file ids.
+    path_scripts: HashMap<String, (usize, Rc<Program>)>,
+    /// The script files running, by the number of frames under them, and their file ids.
+    running_scripts: Vec<(usize, usize)>,
     classes: HashMap<String, Rc<ClassDef>>,
     not_on_path: HashSet<String>,
     /// Class whose method is executing (for `obj@Super` and `method@Super`).
@@ -193,6 +196,7 @@ impl Interpreter {
             next_file: 0,
             file_paths: HashMap::new(),
             path_scripts: HashMap::new(),
+            running_scripts: Vec::new(),
             classes: HashMap::new(),
             not_on_path: HashSet::new(),
             class_stack: Vec::new(),
@@ -676,19 +680,29 @@ impl Interpreter {
             self.not_on_path.insert(name.to_string());
             return None;
         };
+        if crate::class::is_classdef(&src) {
+            return None;
+        }
+        let mut prog = crate::parser::parse(&src).ok()?;
+        let id = self.register_file(file, &src, &mut prog);
+        // A file with statements outside its functions is a script with local functions.
+        if !prog.body.is_empty() || prog.functions.is_empty() {
+            self.path_scripts.insert(name.to_string(), (id, Rc::new(prog)));
+            return None;
+        }
+        let main = prog.functions[0].clone();
+        self.path_functions.insert(name.to_string(), main.clone());
+        Some(main)
+    }
+
+    /// Gives a file just read its id, and records what running it needs: its functions, which
+    /// only its own code sees, and the source for error reports.
+    fn register_file(&mut self, file: PathBuf, src: &str, prog: &mut Program) -> usize {
         let code = CodeSource {
             stem: file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
             path: file.display().to_string(),
             lines: Rc::new(src.lines().map(str::to_string).collect()),
         };
-        if crate::class::is_classdef(&src) {
-            return None;
-        }
-        let mut prog = crate::parser::parse(&src).ok()?;
-        if prog.functions.is_empty() {
-            self.path_scripts.insert(name.to_string(), Rc::new(prog));
-            return None;
-        }
         self.next_file += 1;
         let file_id = self.next_file;
         for f in prog.functions.iter_mut() {
@@ -697,19 +711,38 @@ impl Interpreter {
             }
         }
         self.file_paths.insert(file_id, file);
-        let main = prog.functions[0].clone();
         self.file_locals.insert(file_id, prog.functions.iter().map(|f| (f.name.clone(), f.clone())).collect());
         for f in &prog.functions {
             self.code_sources.entry(f.name.clone()).or_insert_with(|| code.clone());
         }
-        self.local_groups.push((true, prog.functions.iter().map(|f| f.name.clone()).collect()));
-        // Calls from the file resolve its own functions first (`file_locals`); the global
-        // entry only serves handles to a local function used from another file.
-        for f in &prog.functions[1..] {
-            self.path_functions.entry(f.name.clone()).or_insert_with(|| f.clone());
+        if !prog.functions.is_empty() {
+            self.local_groups.push((prog.body.is_empty(), prog.functions.iter().map(|f| f.name.clone()).collect()));
         }
-        self.path_functions.insert(name.to_string(), main.clone());
-        Some(main)
+        file_id
+    }
+
+    /// Runs `f`, the statements of the script file `id`, in the current workspace.
+    fn in_script<T>(&mut self, id: usize, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.running_scripts.push((self.frames.len(), id));
+        let r = f(self);
+        self.running_scripts.pop();
+        r
+    }
+
+    /// A handle to the function that `name` calls here. A local function is bound to the handle,
+    /// which works wherever it is called.
+    pub(crate) fn function_handle(&mut self, name: &str) -> FuncValue {
+        let file = self.cur_file();
+        let local = if file == 0 { self.functions.get(name) } else { self.file_locals.get(&file).and_then(|m| m.get(name)) };
+        match local {
+            Some(f) => FuncValue::Bound(f.clone()),
+            None => FuncValue::Named(name.to_string()),
+        }
+    }
+
+    /// The path of the file a function was read from.
+    pub(crate) fn path_of(&self, f: &Function) -> String {
+        self.file_paths.get(&f.file).map(|p| p.display().to_string()).unwrap_or_default()
     }
 
     /// `clear name`: the persistent variables of the function, and of the other functions of its
@@ -894,14 +927,17 @@ impl Interpreter {
     /// `run(name)`: a script found on the search path (or at a path) run in the current
     /// workspace.
     pub(crate) fn run_script(&mut self, name: &str) -> R<()> {
-        let src = match self.read_path_file(name) {
-            Some((_, src)) => src,
+        let (file, src) = match self.read_path_file(name) {
+            Some(found) => found,
             None => {
                 let p = if name.ends_with(".m") { name.to_string() } else { format!("{name}.m") };
-                std::fs::read_to_string(&p).map_err(|_| LangError::new(format!("RUN cannot execute the file '{name}'. RUN requires a valid MATLAB script"), 0))?
+                let src = std::fs::read_to_string(&p).map_err(|_| LangError::new(format!("RUN cannot execute the file '{name}'. RUN requires a valid MATLAB script"), 0))?;
+                (std::path::absolute(&p).unwrap_or_else(|_| p.into()), src)
             }
         };
-        self.eval_text(&src, 0).map(|_| ())
+        let mut prog = crate::parser::parse(&src)?;
+        let id = self.register_file(file, &src, &mut prog);
+        self.in_script(id, |it| it.eval_program(&prog, 0)).map(|_| ())
     }
 
     // ---- statements --------------------------------------------------------------------
@@ -1928,9 +1964,9 @@ If you want to design a new filter with different specifications, use the design
                         }
                     }
                 }
-                Ok(Value::Func(FuncValue::Anon { f: f.clone(), captured: Rc::new(captured) }))
+                Ok(Value::Func(FuncValue::Anon { f: f.clone(), captured: Rc::new(captured), file: self.cur_file() }))
             }
-            Expr::FuncHandle(n) => Ok(Value::Func(FuncValue::Named(n.clone()))),
+            Expr::FuncHandle(n) => Ok(Value::Func(self.function_handle(n))),
             _ => {
                 let mut v = self.eval_multi(e, 1)?;
                 if v.is_empty() {
@@ -2602,7 +2638,10 @@ If you want to design a new filter with different specifications, use the design
 
     /// The file whose code is running, for resolving local functions.
     fn cur_file(&self) -> usize {
-        self.frames.last().map_or(0, |f| f.file)
+        match self.running_scripts.last() {
+            Some(&(depth, id)) if depth == self.frames.len() => id,
+            _ => self.frames.last().map_or(0, |f| f.file),
+        }
     }
 
     pub fn call_function(&mut self, name: &str, args: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
@@ -2612,7 +2651,7 @@ If you want to design a new filter with different specifications, use the design
                 return self.call_user(&f, args, nargout);
             }
         }
-        if let Some(f) = self.functions.get(name).cloned() {
+        if let Some(f) = self.functions.get(name).filter(|_| file == 0).cloned() {
             return self.call_user(&f, args, nargout);
         }
         // Methods of an object argument take precedence over other functions.
@@ -2631,15 +2670,17 @@ If you want to design a new filter with different specifications, use the design
             if let Some(f) = self.find_path_function(name) {
                 return self.call_user(&f, args, nargout);
             }
-            if let Some(p) = self.path_scripts.get(name).cloned() {
+            if let Some((id, p)) = self.path_scripts.get(name).cloned() {
                 if !args.is_empty() {
-                    return rt(format!("Attempt to execute SCRIPT {name} as a function."));
+                    let path = self.file_paths.get(&id).map(|p| p.display().to_string()).unwrap_or_default();
+                    return rt_id("MATLAB:scriptNotAFunction", format!("Execution of script {name} as a function is not supported:\n{path}"));
                 }
-                self.define_functions(&p);
-                match self.exec_block(&p.body)? {
-                    _ => return Ok(Vec::new()),
-                }
+                return self.in_script(id, |it| it.exec_block(&p.body)).map(|_| Vec::new());
             }
+        }
+        // A function of the main script, called by its name in the code of another file.
+        if let Some(f) = self.functions.get(name).filter(|_| !crate::builtins::exists(name)).cloned() {
+            return self.call_user(&f, args, nargout);
         }
         if let Some(r) = crate::builtins::call(self, name, args, nargout)? {
             return Ok(r);
@@ -2650,7 +2691,8 @@ If you want to design a new filter with different specifications, use the design
     pub fn call_value(&mut self, f: &FuncValue, args: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
         match f {
             FuncValue::Named(n) => self.call_function(n, args, nargout),
-            FuncValue::Anon { f, captured } => {
+            FuncValue::Bound(f) => self.call_user(f, args, nargout),
+            FuncValue::Anon { f, captured, file } => {
                 let has_varargin = f.params.last().is_some_and(|p| p == "varargin");
                 let fixed = f.params.len() - usize::from(has_varargin);
                 if args.len() > fixed && !has_varargin {
@@ -2666,8 +2708,7 @@ If you want to design a new filter with different specifications, use the design
                 if has_varargin {
                     vars.insert("varargin".into(), Value::Cell(CellArray::row(rest)));
                 }
-                let file = self.cur_file();
-                self.frames.push(Frame { vars, globals: HashMap::new(), func: None, file, line: 0 });
+                self.frames.push(Frame { vars, globals: HashMap::new(), func: None, file: *file, line: 0 });
                 let r = self.eval_multi(&f.body, nargout);
                 self.frames.pop();
                 self.depth -= 1;
@@ -2995,7 +3036,7 @@ impl Interpreter {
                 return Some(Callee::User(f.clone()));
             }
         }
-        if let Some(f) = self.functions.get(name) {
+        if let Some(f) = self.functions.get(name).filter(|_| file == 0) {
             return Some(Callee::User(f.clone()));
         }
         if crate::builtins::exists(name) {
@@ -3004,7 +3045,7 @@ impl Interpreter {
         if self.find_class(name).is_some() {
             return None;
         }
-        self.find_path_function(name).map(Callee::User)
+        self.find_path_function(name).or_else(|| self.functions.get(name).cloned()).map(Callee::User)
     }
 
     /// Environment for compiling code that references `names`: variable types (when

@@ -3023,8 +3023,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
         }
         "func2str" => match arg(a, 0, name)? {
             // A named handle gives its bare name (func2str(@sin) is 'sin'), an anonymous one its text.
-            Value::Func(crate::value::FuncValue::Named(n)) => one(Value::chars(n)),
-            Value::Func(f) => one(Value::chars(&crate::display::func_text(f))),
+            Value::Func(f) => one(Value::chars(&f.name().unwrap_or_else(|| crate::display::func_text(f)))),
             _ => rt("Input must be a function handle."),
         },
         "str2func" => {
@@ -3033,7 +3032,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 let e = crate::parser::parse_expr(&s)?;
                 one(it.eval(&e)?)
             } else {
-                one(Value::Func(FuncValue::Named(s)))
+                one(Value::Func(it.function_handle(&s)))
             }
         }
         "arrayfun" | "cellfun" => {

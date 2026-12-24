@@ -419,6 +419,11 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
                     s.set("type", Value::chars("simple"));
                     s.set("file", Value::chars(""));
                 }
+                FuncValue::Bound(f) => {
+                    s.set("function", Value::chars(&f.name));
+                    s.set("type", Value::chars("scopedfunction"));
+                    s.set("file", Value::chars(&it.path_of(f)));
+                }
                 FuncValue::Anon { captured, .. } => {
                     s.set("function", Value::chars(&crate::display::func_text(f)));
                     s.set("type", Value::chars("anonymous"));

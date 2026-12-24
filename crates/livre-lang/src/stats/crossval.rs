@@ -48,10 +48,7 @@ fn is_vector(v: &Value) -> bool {
 /// `func2str` of a function handle.
 fn func_name(f: &Value) -> String {
     match f {
-        Value::Func(fv) => match fv {
-            FuncValue::Named(n) => n.clone(),
-            _ => crate::display::func_text(fv),
-        },
+        Value::Func(fv) => fv.name().unwrap_or_else(|| crate::display::func_text(fv)),
         _ => String::new(),
     }
 }

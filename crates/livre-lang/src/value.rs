@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use crate::ast::AnonFn;
+use crate::ast::{AnonFn, Function};
 use crate::error::{rt, LangError};
 use crate::nd::{self, Dims};
 
@@ -579,13 +579,28 @@ impl StructArray {
 #[derive(Debug, Clone)]
 pub enum FuncValue {
     Named(String),
-    Anon { f: Rc<AnonFn>, captured: Rc<Vec<(String, Value)>> },
+    /// A function that only the code of its file can call: a local function.
+    Bound(Rc<Function>),
+    /// `file` is the one it was written in: its body calls the functions seen there.
+    Anon { f: Rc<AnonFn>, captured: Rc<Vec<(String, Value)>>, file: usize },
+}
+
+impl FuncValue {
+    /// The function's name; None for an anonymous function.
+    pub fn name(&self) -> Option<String> {
+        match self {
+            FuncValue::Named(n) => Some(n.clone()),
+            FuncValue::Bound(f) => Some(f.name.clone()),
+            FuncValue::Anon { .. } => None,
+        }
+    }
 }
 
 impl PartialEq for FuncValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (FuncValue::Named(a), FuncValue::Named(b)) => a == b,
+            (FuncValue::Bound(a), FuncValue::Bound(b)) => Rc::ptr_eq(a, b),
             (FuncValue::Anon { f: a, .. }, FuncValue::Anon { f: b, .. }) => Rc::ptr_eq(a, b),
             _ => false,
         }

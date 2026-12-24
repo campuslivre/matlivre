@@ -297,7 +297,7 @@ fn rows2vars(a: &[Value]) -> Ret {
 /// The prefix of output variable names for a function handle (`Fun` for anonymous ones).
 fn fun_label(f: &Value) -> String {
     match f {
-        Value::Func(FuncValue::Named(n)) => n.clone(),
+        Value::Func(fv) => fv.name().unwrap_or_else(|| "Fun".into()),
         _ => "Fun".into(),
     }
 }
