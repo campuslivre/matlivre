@@ -124,7 +124,7 @@ fn figure_of(it: &mut Interpreter, v: Option<&Value>) -> R<usize> {
     Ok(it.current_figure_index())
 }
 
-/// Writes figure `f` to `path` as `format` (png, jpg, bmp, tif, gif or svg).
+/// Writes figure `f` to `path` as `format` (png, jpg, bmp, tif, gif, svg, eps or pdf).
 fn export(it: &mut Interpreter, f: usize, path: &str, format: &str, dpi: f64) -> R<()> {
     let fig = it.figures[f].clone();
     let Some(exporter) = it.exporter.as_mut() else {
@@ -136,14 +136,18 @@ fn export(it: &mut Interpreter, f: usize, path: &str, format: &str, dpi: f64) ->
             let svg = exporter(&fig, ExportFormat::Svg, 1.0).map_err(|e| LangError::new(e, 0))?;
             return std::fs::write(path, svg).map_err(|e| LangError::new(format!("Unable to write file '{path}': {e}"), 0));
         }
-        "png" => None,
+        "png" | "eps" | "pdf" => None,
         "jpg" | "jpeg" => Some(image::ImageFormat::Jpeg),
         "bmp" => Some(image::ImageFormat::Bmp),
         "tif" | "tiff" => Some(image::ImageFormat::Tiff),
         "gif" => Some(image::ImageFormat::Gif),
-        other => return rt(format!("Unsupported format '{other}'. Use png, jpg, bmp, tif, gif or svg.")),
+        other => return rt(format!("Unsupported format '{other}'. Use png, jpg, bmp, tif, gif, svg, eps or pdf.")),
     };
     let png = exporter(&fig, ExportFormat::Png, scale).map_err(|e| LangError::new(e, 0))?;
+    if matches!(format, "eps" | "pdf") {
+        let page = picture_page(&png, scale, format == "pdf")?;
+        return std::fs::write(path, page).map_err(|e| LangError::new(format!("Unable to write file '{path}': {e}"), 0));
+    }
     match image_format {
         None => std::fs::write(path, png).map_err(|e| LangError::new(format!("Unable to write file '{path}': {e}"), 0)),
         Some(fmt) => {
@@ -151,6 +155,61 @@ fn export(it: &mut Interpreter, f: usize, path: &str, format: &str, dpi: f64) ->
             image::DynamicImage::ImageRgb8(img.to_rgb8()).save_with_format(path, fmt).map_err(|e| LangError::new(format!("Unable to write file '{path}': {e}"), 0))
         }
     }
+}
+
+/// A one-page PDF or EPS file holding a rendered figure as an image. `scale` is the number of
+/// image pixels per figure pixel; a figure pixel is 1/96 inch, as in MATLAB on Windows.
+fn picture_page(png: &[u8], scale: f32, pdf: bool) -> R<Vec<u8>> {
+    use std::io::Write;
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(|e| LangError::new(e.to_string(), 0))?.to_rgba8();
+    let (w, h) = img.dimensions();
+    // The page is white where the figure is transparent (its rounded corners).
+    let rgb: Vec<u8> = img.pixels().flat_map(|p| [0, 1, 2].map(|k| ((p[k] as u32 * p[3] as u32 + 255 * (255 - p[3] as u32)) / 255) as u8)).collect();
+    let points = |px: u32| px as f64 / scale as f64 * 72.0 / 96.0;
+    let (pw, ph) = (points(w), points(h));
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    let data = z.write_all(&rgb).and_then(|()| z.finish()).map_err(|e| LangError::new(e.to_string(), 0))?;
+    if !pdf {
+        let mut out = format!(
+            "%!PS-Adobe-3.0 EPSF-3.0\n%%Creator: MatLivre\n%%BoundingBox: 0 0 {} {}\n%%HiResBoundingBox: 0 0 {pw:.4} {ph:.4}\n%%LanguageLevel: 3\n%%Pages: 1\n%%EndComments\n%%Page: 1 1\ngsave\n{pw:.4} {ph:.4} scale\n/DeviceRGB setcolorspace\n<< /ImageType 1 /Width {w} /Height {h} /BitsPerComponent 8 /Decode [0 1 0 1 0 1]\n   /ImageMatrix [{w} 0 0 -{h} 0 {h}]\n   /DataSource currentfile /ASCIIHexDecode filter /FlateDecode filter >>\nimage\n",
+            pw.round(),
+            ph.round()
+        );
+        for line in data.chunks(39) {
+            line.iter().for_each(|b| out.push_str(&format!("{b:02x}")));
+            out.push('\n');
+        }
+        out.push_str(">\ngrestore\nshowpage\n%%EOF\n");
+        return Ok(out.into_bytes());
+    }
+    let content = format!("q {pw:.4} 0 0 {ph:.4} 0 0 cm /Im0 Do Q");
+    let objects: [(String, Option<&[u8]>); 5] = [
+        ("<< /Type /Catalog /Pages 2 0 R >>".into(), None),
+        ("<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), None),
+        (format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.4} {ph:.4}] /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> >> >>"), None),
+        (format!("<< /Length {} >>", content.len()), Some(content.as_bytes())),
+        (
+            format!("<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>", data.len()),
+            Some(&data),
+        ),
+    ];
+    let mut out = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let mut offsets = Vec::new();
+    for (k, (dict, stream)) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{dict}\n", k + 1).as_bytes());
+        if let Some(s) = stream {
+            out.extend_from_slice(b"stream\n");
+            out.extend_from_slice(s);
+            out.extend_from_slice(b"\nendstream\n");
+        }
+        out.extend_from_slice(b"endobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    offsets.iter().for_each(|o| out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes()));
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+    Ok(out)
 }
 
 fn ext_of(path: &str) -> String {
@@ -168,6 +227,7 @@ fn saveas(it: &mut Interpreter, a: &[Value]) -> Ret {
     let format = match format.as_str() {
         "jpeg" => "jpg".to_string(),
         "tiff" | "tiffn" => "tif".to_string(),
+        "epsc" | "eps2" | "epsc2" => "eps".to_string(),
         "fig" | "m" => return rt("Saving MATLAB figure files (.fig) is not supported; save as png, jpg, svg, ... instead."),
         other => other.to_string(),
     };
@@ -196,7 +256,9 @@ fn print(it: &mut Interpreter, a: &[Value]) -> Ret {
                 "bmp" | "bmp16m" | "bmp256" => "bmp",
                 "tiff" | "tiffn" => "tif",
                 "svg" => "svg",
-                "meta" | "pdf" | "epsc" | "eps" | "epsc2" | "eps2" => return rt(format!("The '-d{d}' format is not supported; use -dpng, -djpeg, -dtiff, -dbmp or -dsvg.")),
+                "pdf" => "pdf",
+                "eps" | "epsc" | "eps2" | "epsc2" => "eps",
+                "meta" => return rt("The '-dmeta' format is not supported; use -dpng, -djpeg, -dtiff, -dbmp, -dsvg, -depsc or -dpdf."),
                 other => return rt(format!("Unrecognized output format '-d{other}'.")),
             }
             .to_string();
@@ -233,7 +295,7 @@ fn exportgraphics(it: &mut Interpreter, a: &[Value]) -> Ret {
     let format = match ext_of(&path).as_str() {
         "jpeg" => "jpg".to_string(),
         "tiff" => "tif".to_string(),
-        "" => return rt("File name must include an extension (png, jpg, tif, gif or svg)."),
+        "" => return rt("File name must include an extension (png, jpg, tif, gif, svg, eps or pdf)."),
         e => e.to_string(),
     };
     export(it, f, &path, &format, dpi)?;

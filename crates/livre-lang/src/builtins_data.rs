@@ -2,7 +2,7 @@
 //!
 //! MAT-files use the documented Level 5 format (also used by -v6 and -v7 files): numeric,
 //! logical, char, cell and struct variables, compressed (miCOMPRESSED) or not. Sparse arrays
-//! load as full matrices; objects such as strings, datetimes and tables saved by MATLAB are
+//! stay sparse (complex ones are saved full); objects such as strings, datetimes and tables saved by MATLAB are
 //! skipped with a warning. `save` writes compressed Level 5 files, which MATLAB reads.
 
 use std::io::{Read, Write};
@@ -300,14 +300,18 @@ fn read_matrix(d: &[u8]) -> Option<(String, Option<Value>)> {
             let (ir, jc, pr) = (numbers(ty_ir, ir), numbers(ty_jc, jc), numbers(ty_pr, pr));
             let rows = dims.first().copied().unwrap_or(0);
             let cols = dims.get(1).copied().unwrap_or(0);
-            let mut data = vec![0.0; rows * cols];
+            let mut entries = Vec::with_capacity(pr.len());
             for c in 0..cols {
-                for k in jc[c] as usize..jc.get(c + 1).copied().unwrap_or(0.0) as usize {
-                    data[c * rows + ir[k] as usize] = pr.get(k).copied().unwrap_or(0.0);
+                for k in *jc.get(c)? as usize..*jc.get(c + 1)? as usize {
+                    let row = *ir.get(k)? as usize;
+                    if row >= rows {
+                        return None;
+                    }
+                    entries.push((row as u32, c as u32, *pr.get(k)?));
                 }
             }
-            let m = Matrix::new(rows, cols, data);
-            Some(Value::Num(if logical { m.cast_to(Kind::Logical) } else { m }))
+            let c = crate::sparse_ops::from_triplets(rows, cols, entries, crate::sparse_ops::Dup::Last, logical);
+            crate::indexing::sparse_value(rows, cols, c.ptr, c.idx, c.val, logical).ok()
         }
         c => match class_kind(c) {
             Some(kind) => {
@@ -385,6 +389,13 @@ fn write_matrix(name: &str, v: &Value) -> R<Vec<u8>> {
         w.element(MI_INT8, name.as_bytes());
     };
     match v {
+        // Small sparse matrices are held as full arrays flagged sparse.
+        Value::Num(m) if m.sparse && m.im.is_none() && m.dims.len() == 2 => {
+            let (rows, cols) = (m.rows(), m.cols());
+            let entries = m.data.iter().enumerate().filter(|(_, &x)| x != 0.0).map(|(k, &x)| ((k % rows) as u32, (k / rows) as u32, x)).collect();
+            let c = crate::sparse_ops::from_triplets(rows, cols, entries, crate::sparse_ops::Dup::Last, m.kind == Kind::Logical);
+            return write_matrix(name, &Value::Sparse(std::sync::Arc::new(c)));
+        }
         Value::Num(m) => {
             let (class, ty, width) = match m.kind {
                 Kind::Char => (MX_CHAR, MI_UINT16, 2),
@@ -455,6 +466,17 @@ fn write_matrix(name: &str, v: &Value) -> R<Vec<u8>> {
                     w.element(MI_MATRIX, &sub);
                 }
             }
+        }
+        Value::Sparse(c) => {
+            flags[0] = MX_SPARSE;
+            if c.logical {
+                flags[1] |= 0x02;
+            }
+            flags[4..8].copy_from_slice(&(c.val.len().max(1) as u32).to_le_bytes());
+            header(&mut w, flags);
+            w.element(MI_INT32, &c.idx.iter().flat_map(|&i| (i as i32).to_le_bytes()).collect::<Vec<u8>>());
+            w.element(MI_INT32, &c.ptr.iter().flat_map(|&p| (p as i32).to_le_bytes()).collect::<Vec<u8>>());
+            w.element(MI_DOUBLE, &c.val.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
         }
         Value::Str(s) if s.data.len() == 1 => return write_matrix(name, &Value::chars(&s.data[0].clone().unwrap_or_default())),
         other => return rt(format!("Saving values of class '{}' is not supported yet.", other.class_name())),
@@ -547,10 +569,110 @@ const SAVE_LOAD_METHODS: &[&str] = &["saveobj", "loadobj"];
 const OBJ_CLASS: &str = "MatlivreObjectClass";
 const OBJ_SAVED: &str = "MatlivreSavedByObject";
 
+/// The class name marking a saved function handle, and its fields.
+const FUNC_CLASS: &str = "function_handle";
+const FUNC_TEXT: &str = "MatlivreFunctionText";
+const FUNC_VARS: &str = "MatlivreFunctionVariables";
+
+/// Whether `v` is or contains something the MAT-file writer has no element for.
+fn needs_marking(v: &Value) -> bool {
+    match v {
+        Value::Object(_) | Value::Func(_) => true,
+        Value::Cell(c) => c.data.iter().any(needs_marking),
+        Value::Struct(s) => s.elems.iter().flatten().any(needs_marking),
+        _ => false,
+    }
+}
+
+/// `v` as `save` stores it, with the objects and function handles in it (at any depth of
+/// structures, cells and properties) replaced by marked structs. `open` holds the objects
+/// being converted, to stop at handles that refer back to themselves.
+fn value_for_save(it: &mut Interpreter, v: &Value, open: &mut Vec<*const ()>) -> R<Value> {
+    if !needs_marking(v) {
+        return Ok(v.clone());
+    }
+    Ok(match v {
+        Value::Cell(c) => {
+            let data = c.data.iter().map(|x| value_for_save(it, x, open)).collect::<R<Vec<_>>>()?;
+            Value::Cell(CellArray::from_dims(c.dims.clone(), data))
+        }
+        Value::Struct(s) => {
+            let elems = s.elems.iter().map(|e| e.iter().map(|x| value_for_save(it, x, open)).collect::<R<Vec<_>>>()).collect::<R<Vec<_>>>()?;
+            Value::Struct(StructArray { dims: s.dims.clone(), fields: s.fields.clone(), elems })
+        }
+        Value::Func(f) => {
+            let mut vars = StructArray::scalar();
+            if let FuncValue::Anon { captured, .. } = f {
+                for (n, x) in captured.iter() {
+                    vars.set(n, value_for_save(it, x, open)?);
+                }
+            }
+            let mut s = StructArray::scalar();
+            s.set(OBJ_CLASS, Value::chars(FUNC_CLASS));
+            s.set(FUNC_TEXT, Value::chars(&crate::display::func_text(f)));
+            s.set(FUNC_VARS, Value::Struct(vars));
+            Value::Struct(s)
+        }
+        Value::Object(o) => {
+            let id = std::rc::Rc::as_ptr(&o.props) as *const ();
+            if open.contains(&id) {
+                return rt(format!("Saving a '{}' object that refers back to itself is not supported yet.", o.class.name));
+            }
+            open.push(id);
+            let marked = object_for_save(it, v)?;
+            let r = if let Value::Struct(_) = marked { value_for_save(it, &marked, open)? } else { marked };
+            open.pop();
+            r
+        }
+        _ => v.clone(),
+    })
+}
+
+/// The value a loaded one stands for: marked structs, at any depth, become objects and
+/// function handles again.
+fn value_from_load(it: &mut Interpreter, v: Value) -> R<Value> {
+    match v {
+        Value::Cell(mut c) => {
+            c.data = c.data.into_iter().map(|x| value_from_load(it, x)).collect::<R<_>>()?;
+            Ok(Value::Cell(c))
+        }
+        Value::Struct(mut s) => {
+            s.elems = s.elems.into_iter().map(|e| e.into_iter().map(|x| value_from_load(it, x)).collect::<R<Vec<_>>>()).collect::<R<_>>()?;
+            if s.elems.len() == 1 && s.get(OBJ_CLASS).and_then(|c| c.text().ok()).as_deref() == Some(FUNC_CLASS) {
+                return function_from_load(it, &s);
+            }
+            if s.elems.len() == 1 && s.get(OBJ_CLASS).and_then(|c| c.text().ok()).as_deref() == Some("RandStream") {
+                return crate::random::stream_from_fields(it, &s);
+            }
+            object_from_load(it, Value::Struct(s))
+        }
+        v => Ok(v),
+    }
+}
+
+fn function_from_load(it: &mut Interpreter, s: &StructArray) -> R<Value> {
+    let text = s.get(FUNC_TEXT).map(|t| t.text()).transpose()?.unwrap_or_default();
+    let f = it.call_function("str2func", vec![Value::chars(&text)], 1)?.into_iter().next();
+    let vars = match s.get(FUNC_VARS) {
+        Some(Value::Struct(v)) if v.elems.len() == 1 => v.fields.iter().cloned().zip(v.elems[0].iter().cloned()).collect(),
+        _ => Vec::new(),
+    };
+    Ok(match f {
+        // The variables are those captured when it was made, not the ones around `load`.
+        Some(Value::Func(FuncValue::Anon { f, file, scope, .. })) => Value::Func(FuncValue::Anon { f, captured: std::rc::Rc::new(vars), file, scope }),
+        Some(Value::Func(FuncValue::Named(n))) => Value::Func(FuncValue::Named(n.trim_start_matches('@').to_string())),
+        _ => Value::empty(),
+    })
+}
+
 /// A user classdef object as `save` stores it: its saveobj result, or its properties, as a
 /// struct marked with its class.
 fn object_for_save(it: &mut Interpreter, v: &Value) -> R<Value> {
     let Value::Object(o) = v else { return Ok(v.clone()) };
+    if let Some(mut s) = crate::random::stream_fields(it, v) {
+        s.set(OBJ_CLASS, Value::chars(&o.class.name));
+        return Ok(Value::Struct(s));
+    }
     if crate::gfx::is_gfx(v) || it.find_class(&o.class.name).is_none() {
         return Ok(v.clone());
     }
@@ -633,7 +755,7 @@ fn load(it: &mut Interpreter, a: &[Value], nargout: usize) -> Ret {
             }
             match v {
                 Some(v) => {
-                    let v = object_from_load(it, v)?;
+                    let v = value_from_load(it, v)?;
                     all.push((name, v));
                 }
                 None => it.emit(OutputKind::Warning(format!("Variable '{name}' has a class MatLivre cannot load yet and was skipped."))),
@@ -697,7 +819,7 @@ fn save(it: &mut Interpreter, a: &[Value]) -> R<()> {
         }
         for n in wanted {
             if let Some(v) = it.get_var(&n).cloned() {
-                let v = object_for_save(it, &v)?;
+                let v = value_for_save(it, &v, &mut Vec::new())?;
                 vars.push((n.clone(), v));
             }
         }

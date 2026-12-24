@@ -33,6 +33,15 @@ const NAMES: &[&str] = &[
     "mrdivide", "mldivide", "mpower", "eq", "ne", "lt", "le", "gt", "ge", "and", "or", "not", "xor", "colon", "isobject", "isstring",
 ];
 
+/// The result of `find`: a row for a row vector, else a column; `[]` for a zero scalar or `[]`.
+pub(crate) fn positions(dims: &[usize], data: Vec<f64>) -> Matrix {
+    match dims {
+        [1, 1] | [0, 0] if data.is_empty() => Matrix::zeros(0, 0),
+        [1, _] => Matrix::row(data),
+        _ => Matrix::col(data),
+    }
+}
+
 pub fn exists(name: &str) -> bool {
     all_names().contains(name)
 }
@@ -128,6 +137,11 @@ pub(crate) fn class_option(args: &[Value]) -> R<(Vec<Value>, Kind)> {
     Ok((rest, kind))
 }
 
+fn is_row_vector(v: &Value) -> bool {
+    let d = v.dims();
+    d.len() == 2 && d[0] == 1 && d[1] > 0
+}
+
 /// Parses size arguments: `()`, `(n)`, `(r, c, …)`, `([r c …])`.
 pub(crate) fn size_args(args: &[Value]) -> R<Dims> {
     let nums: Vec<&Value> = args.iter().filter(|a| !a.is_text()).collect();
@@ -141,15 +155,79 @@ pub(crate) fn size_args(args: &[Value]) -> R<Dims> {
         0 => Ok(vec![1, 1]),
         1 => {
             let m = nums[0].as_matrix()?;
-            if m.numel() >= 2 {
+            if !is_row_vector(nums[0]) {
+                rt_id("MATLAB:NonIntegerInput", "Size vector should be a row vector with real elements.")
+            } else if m.numel() >= 2 {
                 Ok(nd::normalize(m.data.iter().map(|&x| dim(x)).collect::<R<_>>()?))
             } else {
                 let n = dim(nums[0].scalar()?)?;
                 Ok(vec![n, n])
             }
         }
-        _ => Ok(nd::normalize(nums.iter().map(|v| dim(v.scalar()?)).collect::<R<_>>()?)),
+        // An empty size is 0: zeros([], 3) is 0-by-3.
+        _ => Ok(nd::normalize(nums.iter().map(|v| if v.numel() == 0 { Ok(0) } else { dim(v.scalar()?) }).collect::<R<_>>()?)),
     }
+}
+
+/// Output `j` (1-based) of cellfun or arrayfun with 'UniformOutput' true: the results, scalars
+/// of one class, joined into an array of size `dims`.
+fn uniform_output(it: &mut Interpreter, name: &str, res: Vec<Value>, dims: &[usize], j: usize) -> R<Value> {
+    let fail = |id: &str, msg: String| rt_id(&format!("MATLAB:{name}:{id}"), msg);
+    let Some(first) = res.first() else { return Ok(Value::Num(Matrix::from_dims(dims.to_vec(), Vec::new()))) };
+    let class = first.class_name();
+    let categorical = crate::containers::is_categorical(first);
+    for (k, v) in res.iter().enumerate() {
+        let k = k + 1;
+        let no_array = matches!(v, Value::Table(_) | Value::Object(_)) && !(crate::containers::is_categorical(v) || crate::gfx::is_gfx(v) || crate::class::is_on_off(v));
+        if matches!(first, Value::Func(_)) {
+            return fail("UnimplementedOutputArrayType", "function_handle output type is not supported. Set 'UniformOutput' to false.".into());
+        }
+        if v.numel() != 1 {
+            return fail("NotAScalarOutput", format!("Non-scalar in Uniform output, at index {k}, output {j}.\nSet 'UniformOutput' to false."));
+        }
+        if no_array {
+            return fail("SubsasgnProblem", format!("Unable to assign into Uniform output array {j} at index {k}. Set 'UniformOutput' to false."));
+        }
+        if v.class_name() != class {
+            let msg = format!("Mismatch in type of outputs, at index {k}, output {j} ({class} versus {}).\nSet 'UniformOutput' to false.", v.class_name());
+            return fail("MismatchInOutputTypes", msg);
+        }
+        match (v, first) {
+            (Value::Num(m), _) if m.sparse => return fail("SparseNotSupported", "Sparse Arrays are not supported. See SPFUN.".into()),
+            (Value::Struct(s), Value::Struct(f)) => {
+                if s.fields.len() != f.fields.len() {
+                    let msg = format!("At index {k}, output {j}, the number of struct fields does not match previous number of fields. Set 'UniformOutput' to false.");
+                    return fail("structFieldNumberMismatch", msg);
+                }
+                if let Some((new, old)) = s.fields.iter().zip(&f.fields).find(|(new, old)| new != old) {
+                    let msg = format!("At index {k}, output {j}, the name of struct field '{new}' does not match previous name '{old}'. Set 'UniformOutput' to false.");
+                    return fail("structFieldNameMismatch", msg);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Value::Num(m) = first {
+        let kind = m.kind;
+        let (mut data, mut im) = (Vec::with_capacity(res.len()), Vec::with_capacity(res.len()));
+        for v in &res {
+            let Value::Num(m) = v else { unreachable!() };
+            data.push(m.data[0]);
+            im.push(m.im_at(0));
+        }
+        let mut out = Matrix::from_dims(dims.to_vec(), data).with_kind(kind);
+        out.im = res.iter().any(|v| matches!(v, Value::Num(m) if m.im.is_some())).then_some(im);
+        return Ok(Value::Num(out));
+    }
+    if categorical {
+        return crate::containers::cat_reshape(&crate::containers::concat(res, 2)?, dims);
+    }
+    if crate::gfx::is_gfx(first) {
+        return crate::gfx::concat(res, usize::from(dims[0] == 1));
+    }
+    let joined = crate::indexing::concat(res, 1)?;
+    let size = Value::Num(Matrix::row(dims.iter().map(|&d| d as f64).collect()));
+    Ok(it.call_function("reshape", vec![joined, size], 1)?.remove(0))
 }
 
 /// First non-singleton dimension (1-based).
@@ -1375,6 +1453,9 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
         }
         "repmat" => {
             let v = arg(a, 0, name)?;
+            if a[1..].iter().any(|v| v.numel() == 0) || a.len() == 2 && !is_row_vector(&a[1]) {
+                return rt_id("MATLAB:repmat:invalidReplications", "Replication factors must be a row vector of integers or integer scalars.");
+            }
             let reps = size_args(&a[1..])?;
             let src = v.dims();
             let n = src.len().max(reps.len());
@@ -2357,12 +2438,17 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
         }
         "unique" => {
             let v = arg(a, 0, name)?;
+            let flag = |f: &str| a[1..].iter().any(|v| v.text().map(|t| t.eq_ignore_ascii_case(f)).unwrap_or(false));
+            // 'legacy' (before R2012b): the last occurrences, in vectors shaped like the input.
+            let legacy = flag("legacy");
+            let (stable, rows, last) = (flag("stable"), flag("rows"), flag("last") || legacy && !flag("first"));
             if let Value::Cell(_) | Value::Str(_) = v {
-                return crate::builtins_text::unique_text(v);
+                return crate::builtins_text::unique_text(v, stable, last, legacy);
             }
             let m = m_arg(a, 0, name)?;
-            let flag = |f: &str| a[1..].iter().any(|v| v.text().map(|t| t.eq_ignore_ascii_case(f)).unwrap_or(false));
-            let (stable, rows, last) = (flag("stable"), flag("rows"), flag("last"));
+            // Before R2012b no elements gave 0×0 for 0×0 and a column for the other sizes.
+            let none = legacy && !rows && m.dims == [0, 0];
+            let row = m.dims.len() == 2 && m.dims[0] == 1 && !(legacy && m.numel() == 0);
             // Items: the elements, or the rows with 'rows'.
             let (r, c) = (m.rows(), m.cols());
             let items: Vec<Vec<f64>> = if rows { (0..r).map(|i| (0..c).map(|j| m.data[j * r + i]).collect()).collect() } else { Vec::new() };
@@ -2427,15 +2513,19 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 Matrix::new(k, c, d)
             } else {
                 let vals: Vec<f64> = order.iter().map(|&g| m.data[groups[g].0]).collect();
-                if m.dims.len() == 2 && m.dims[0] == 1 { Matrix::row(vals) } else { Matrix::col(vals) }
+                if none { Matrix::empty() } else if row { Matrix::row(vals) } else { Matrix::col(vals) }
             };
-            Ok(Some(vec![Value::Num(out.with_kind(m.kind)), Value::Num(Matrix::col(ia)), Value::Num(Matrix::col(ic))]))
+            let index = |v: Vec<f64>| Value::Num(if none { Matrix::empty() } else if legacy && !rows && row { Matrix::row(v) } else { Matrix::col(v) });
+            Ok(Some(vec![Value::Num(out.with_kind(m.kind)), index(ia), index(ic)]))
         }
         "ismember" => {
             let x = arg(a, 0, name)?;
             let set = arg(a, 1, name)?;
+            // The first position of a value in the set; the last one with 'legacy'.
+            let legacy = a[2..].iter().any(|v| v.text().is_ok_and(|t| t.eq_ignore_ascii_case("legacy")));
+            let order = |n: usize| (0..n).map(move |k| if legacy { n - 1 - k } else { k });
             if x.is_text() || matches!(x, Value::Cell(_) | Value::Str(_)) {
-                return crate::builtins_text::ismember_text(x, set);
+                return crate::builtins_text::ismember_text(x, set, legacy);
             }
             let xm = x.to_matrix()?;
             let sm = set.to_matrix()?;
@@ -2452,7 +2542,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                     }).collect()
                 };
                 let mut first: std::collections::HashMap<Vec<u64>, usize> = std::collections::HashMap::with_capacity(sr);
-                for k in 0..sr {
+                for k in order(sr) {
                     if let Some(kk) = key(&sm, sr, k) {
                         first.entry(kk).or_insert(k);
                     }
@@ -2466,7 +2556,8 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
             // First position of each value of the set (-0 and 0 are equal, NaN equals nothing).
             let norm = |v: f64| if v == 0.0 { 0.0f64 } else { v };
             let mut first: std::collections::HashMap<u64, usize> = std::collections::HashMap::with_capacity(sm.data.len());
-            for (p, &s) in sm.data.iter().enumerate() {
+            for p in order(sm.data.len()) {
+                let s = sm.data[p];
                 if !s.is_nan() {
                     first.entry(norm(s).to_bits()).or_insert(p);
                 }
@@ -2496,7 +2587,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 } else {
                     m.data.chunks(CH).enumerate().flat_map(|(c, ch)| pick(c, ch)).collect()
                 };
-                return mat(if m.dims.len() == 2 && m.dims[0] == 1 { Matrix::row(data) } else { Matrix::col(data) });
+                return mat(positions(&m.dims, data));
             }
             let mut ix: Vec<usize> = (0..m.numel()).filter(|&i| m.data[i] != 0.0 || m.im_at(i) != 0.0).collect();
             if last {
@@ -2513,7 +2604,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 return Ok(Some(vec![Value::Num(Matrix::col(r)), Value::Num(Matrix::col(c)), Value::Num(vals)]));
             }
             let data: Vec<f64> = ix.iter().map(|&i| (i + 1) as f64).collect();
-            mat(if m.dims.len() == 2 && m.dims[0] == 1 { Matrix::row(data) } else { Matrix::col(data) })
+            mat(positions(&m.dims, data))
         }
         "diff" => {
             let m = m_arg(a, 0, name)?;
@@ -3023,8 +3114,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
         }
         "func2str" => match arg(a, 0, name)? {
             // A named handle gives its bare name (func2str(@sin) is 'sin'), an anonymous one its text.
-            Value::Func(crate::value::FuncValue::Named(n)) => one(Value::chars(n)),
-            Value::Func(f) => one(Value::chars(&crate::display::func_text(f))),
+            Value::Func(f) => one(Value::chars(&f.name().unwrap_or_else(|| crate::display::func_text(f)))),
             _ => rt("Input must be a function handle."),
         },
         "str2func" => {
@@ -3033,7 +3123,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 let e = crate::parser::parse_expr(&s)?;
                 one(it.eval(&e)?)
             } else {
-                one(Value::Func(FuncValue::Named(s)))
+                one(Value::Func(it.function_handle(&s)))
             }
         }
         "arrayfun" | "cellfun" => {
@@ -3115,29 +3205,8 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 if res.is_empty() && nargout == 0 && n > 0 {
                     return none();
                 }
-                // Scalar strings join into a string array.
-                if uniform && !res.is_empty() && res.iter().all(|v| matches!(v, Value::Str(s) if s.data.len() == 1)) {
-                    let data = res.into_iter().map(|v| if let Value::Str(s) = v { s.data.into_iter().next().unwrap() } else { unreachable!() }).collect();
-                    outs.push(Value::Str(StrArray::from_dims(dims.clone(), data)));
-                    continue;
-                }
                 if uniform {
-                    let mut data = Vec::with_capacity(n);
-                    let mut kind = None;
-                    for (k, v) in res.iter().enumerate() {
-                        match v {
-                            Value::Num(m) if m.numel() == 1 && !m.is_complex() => {
-                                kind = Some(match kind {
-                                    None => m.kind,
-                                    Some(prev) if prev == m.kind => prev,
-                                    _ => Kind::Double,
-                                });
-                                data.push(m.data[0]);
-                            }
-                            _ => return rt(format!("Non-scalar in Uniform output, at index {}, output 1. Set 'UniformOutput' to false.", k + 1)),
-                        }
-                    }
-                    outs.push(Value::Num(Matrix::from_dims(dims.clone(), data).with_kind(kind.unwrap_or(Kind::Double))));
+                    outs.push(uniform_output(it, name, res, &dims, outs.len() + 1)?);
                 } else {
                     outs.push(Value::Cell(CellArray::from_dims(dims.clone(), res)));
                 }
@@ -3187,8 +3256,15 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
         "pause" | "drawnow" | "clc" | "validateattributes" | "narginchk" | "nargchk" => none(),
         "pwd" => one(Value::chars(&std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default())),
         "clear" => {
-            if a.is_empty() || a.iter().any(|v| v.text().map(|s| s == "all" || s == "variables").unwrap_or(false)) {
+            let first = a.first().and_then(|v| v.text().ok()).unwrap_or_default();
+            if matches!(first.as_str(), "global" | "-global") {
+                it.clear_globals(&a[1..].iter().map(|v| v.text()).collect::<R<Vec<_>>>()?);
+            } else if a.is_empty() || a.iter().any(|v| v.text().map(|s| s == "all" || s == "variables").unwrap_or(false)) {
                 it.clear_current_scope();
+                if a.iter().any(|v| v.text().is_ok_and(|s| s == "all")) {
+                    it.clear_globals(&[]);
+                    it.forget_function("functions");
+                }
             } else {
                 // Names, wildcards (`a*`), or regular expressions after `-regexp`.
                 let mut regexp = false;
@@ -3200,7 +3276,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                     }
                     if regexp {
                         let re = fancy_regex::Regex::new(&pat).map_err(|e| LangError::new(e.to_string(), 0))?;
-                        for n in it.var_names() {
+                        for n in it.var_names_with_globals() {
                             if re.is_match(&n).unwrap_or(false) {
                                 it.remove_var(&n);
                             }
@@ -3208,13 +3284,14 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                     } else if pat.contains('*') {
                         let re = format!("^{}$", pat.split('*').map(fancy_regex::escape).collect::<Vec<_>>().join(".*"));
                         let re = fancy_regex::Regex::new(&re).map_err(|e| LangError::new(e.to_string(), 0))?;
-                        for n in it.var_names() {
+                        for n in it.var_names_with_globals() {
                             if re.is_match(&n).unwrap_or(false) {
                                 it.remove_var(&n);
                             }
                         }
                     } else {
                         it.remove_var(&pat);
+                        it.forget_function(&pat);
                     }
                 }
             }

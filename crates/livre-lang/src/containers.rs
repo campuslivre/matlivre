@@ -1032,6 +1032,13 @@ pub fn concat(items: Vec<Value>, dim: usize) -> R<Value> {
     Ok(out.value())
 }
 
+/// The elements of `v` in an array of size `dims`.
+pub fn cat_reshape(v: &Value, dims: &[usize]) -> R<Value> {
+    let c = cat_from(v)?;
+    let codes = c.codes.clone().reshaped(dims.to_vec());
+    Ok(c.with_codes(codes).value())
+}
+
 /// `c(idx)`.
 pub fn cat_index(v: &Value, idx: &[IndexArg]) -> R<Value> {
     let c = Cat::from_value(v).unwrap();

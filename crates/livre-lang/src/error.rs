@@ -5,6 +5,8 @@ use std::fmt;
 pub struct LangError {
     pub message: String,
     pub line: usize,
+    /// The 1-based column of a syntax error (0 when not known).
+    pub column: usize,
     /// MATLAB's error identifier (`'MATLAB:validators:mustBePositive'`); empty when none.
     pub identifier: String,
     /// Where the error happened, innermost first (`MException.stack`).
@@ -27,12 +29,17 @@ pub struct ErrFrame {
 
 impl LangError {
     pub fn new(message: impl Into<String>, line: usize) -> Self {
-        Self { message: message.into(), line, identifier: String::new(), stack: Vec::new(), captured: false, raised: false, drop_frames: 0 }
+        Self { message: message.into(), line, column: 0, identifier: String::new(), stack: Vec::new(), captured: false, raised: false, drop_frames: 0 }
     }
 
     /// Marks the error as raised by `error` or `throw` in user code.
     pub fn raised(mut self) -> Self {
         self.raised = true;
+        self
+    }
+
+    pub fn at_column(mut self, column: usize) -> Self {
+        self.column = column;
         self
     }
 

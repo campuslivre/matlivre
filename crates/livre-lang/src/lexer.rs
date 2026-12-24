@@ -76,6 +76,8 @@ fn keyword(s: &str) -> Option<Kw> {
 pub struct Token {
     pub tok: Tok,
     pub line: usize,
+    /// 1-based column of the first character.
+    pub column: usize,
     /// Whitespace immediately preceded this token.
     pub space_before: bool,
     /// The source text of a number (`2e-3`, `3i`), which `func2str` shows as typed.
@@ -90,7 +92,7 @@ const OPS: [&str; 30] = [
 pub fn tokenize(src: &str) -> Result<Vec<Token>, LangError> {
     // A UTF-8 byte order mark (files saved by Notepad or PowerShell) is not code.
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-    Lexer { s: src.as_bytes(), src, i: 0, line: 1, out: Vec::new(), brackets: Vec::new(), after_params: false, in_args: false, num_text: None }.run()
+    Lexer { s: src.as_bytes(), src, i: 0, line: 1, start: 0, column: 1, column_at: 0, out: Vec::new(), brackets: Vec::new(), after_params: false, in_args: false, num_text: None }.run()
 }
 
 struct Lexer<'a> {
@@ -98,6 +100,11 @@ struct Lexer<'a> {
     src: &'a str,
     i: usize,
     line: usize,
+    /// Where the current token starts.
+    start: usize,
+    /// The column of position `column_at`, on the current line.
+    column: usize,
+    column_at: usize,
     out: Vec<Token>,
     /// Open bracket stack: b'(', b'[', b'{' (b'@' for the parameter list of `@(x)`).
     brackets: Vec<u8>,
@@ -118,7 +125,21 @@ impl<'a> Lexer<'a> {
     fn push(&mut self, tok: Tok, space_before: bool) {
         self.after_params = false;
         let text = self.num_text.take();
-        self.out.push(Token { tok, line: self.line, space_before, text });
+        self.column = self.column();
+        self.column_at = self.start;
+        self.out.push(Token { tok, line: self.line, column: self.column, space_before, text });
+    }
+
+    /// Column of the current token.
+    fn column(&self) -> usize {
+        self.column + self.src[self.column_at..self.start].chars().count()
+    }
+
+    /// The position is the start of the next line.
+    fn next_line(&mut self) {
+        self.line += 1;
+        self.column = 1;
+        self.column_at = self.i;
     }
 
     fn in_matrix(&self) -> bool {
@@ -147,7 +168,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn err(&self, msg: impl Into<String>) -> LangError {
-        LangError::new(msg, self.line)
+        LangError::new(msg, self.line).at_column(self.column())
     }
 
     fn run(mut self) -> Result<Vec<Token>, LangError> {
@@ -159,6 +180,7 @@ impl<'a> Lexer<'a> {
                 space = true;
             }
             let c = self.peek(0);
+            self.start = self.i;
             if c == 0 {
                 break;
             }
@@ -181,7 +203,7 @@ impl<'a> Lexer<'a> {
                 }
                 if self.peek(0) == b'\n' {
                     self.i += 1;
-                    self.line += 1;
+                    self.next_line();
                 }
                 continue;
             }
@@ -195,7 +217,7 @@ impl<'a> Lexer<'a> {
                 } else if self.brackets.is_empty() {
                     self.push(Tok::Newline, space);
                 }
-                self.line += 1;
+                self.next_line();
                 at_line_start = true;
                 continue;
             }
@@ -375,7 +397,7 @@ impl<'a> Lexer<'a> {
                 return;
             }
             self.i += 1;
-            self.line += 1;
+            self.next_line();
             let mut k = 0;
             while matches!(self.peek(k), b' ' | b'\t') {
                 k += 1;
@@ -478,7 +500,7 @@ impl<'a> Lexer<'a> {
         loop {
             let c = self.peek(0);
             if c == 0 || c == b'\n' {
-                return Err(LangError::new("String is not terminated properly.", start_line));
+                return Err(LangError::new("String is not terminated properly.", start_line).at_column(self.column()));
             }
             if c == q {
                 if self.peek(1) == q {
@@ -514,8 +536,18 @@ impl<'a> Lexer<'a> {
         if c == b'.' && PATH_COMMANDS.contains(&word) && matches!(self.peek(k + 1), b'.' | b'/' | b'\\') && !(self.peek(k + 1) == b'.' && self.peek(k + 2) == b'.') {
             return true;
         }
+        // `cd /tmp`, `addpath /opt/x` and `cd ~/x`: an absolute or home path right after the
+        // blank (`a / b` is an expression).
+        if PATH_COMMANDS.contains(&word) && (c == b'/' || c == b'~' && matches!(self.peek(k + 1), b'/' | b'\n' | b'\r' | 0 | b';')) && !matches!(self.peek(k + 1), b' ' | b'\t' | b'=') {
+            return true;
+        }
         // `format +`: a lone operator character ending the statement.
         if c == b'+' && matches!(self.peek(k + 1), b'\n' | b'\r' | 0 | b';' | b',') {
+            return true;
+        }
+        // `figure 2`, `disp 'text'` and `disp "text"` (whose quotes are part of the word): a
+        // number or a text right after a name is no expression either.
+        if c.is_ascii_digit() || matches!(c, b'\'' | b'"') && !matches!(self.peek(k + 1), b' ' | b'\t' | b'\r' | b'\n' | 0 | b';' | b',') {
             return true;
         }
         if !(c.is_ascii_alphabetic() || c == b'-') {
@@ -572,6 +604,7 @@ impl<'a> Lexer<'a> {
                 return;
             }
             let start = self.i;
+            self.start = start;
             if c == b'\'' {
                 if let Ok(s) = self.quoted(b'\'') {
                     self.push(Tok::CmdArg(s), true);

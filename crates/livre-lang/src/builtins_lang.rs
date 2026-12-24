@@ -9,7 +9,7 @@ use crate::value::*;
 type R<T> = Result<T, LangError>;
 
 pub const NAMES: &[&str] = &[
-    "eval", "evalc", "evalin", "assignin", "run", "mfilename", "iskeyword", "isvarname", "genvarname", "namelengthmax", "nargoutchk",
+    "eval", "evalc", "evalin", "assignin", "run", "mfilename", "dbstack", "iskeyword", "isvarname", "genvarname", "namelengthmax", "nargoutchk",
     "validatestring", "builtin", "who", "whos", "clearvars", "which", "matlabRelease", "isMATLABReleaseOlderThan", "verLessThan", "ver",
     "cd", "genpath", "type", "import", "input",
 ];
@@ -198,9 +198,49 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
             it.run_script(&script)?;
             none()
         }
+        // The file whose code runs: its name, its path without the extension, or its class.
         "mfilename" => {
-            let n = it.current_function().unwrap_or_default();
-            one(Value::chars(&n))
+            let option = a.first().map(|v| v.text()).transpose()?.unwrap_or_default();
+            if option == "class" {
+                return one(Value::chars(&it.running_class().unwrap_or_default()));
+            }
+            let file = it.running_file().unwrap_or_default();
+            let text = match option.as_str() {
+                "fullpath" => file.with_extension("").display().to_string(),
+                _ => file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            };
+            one(Value::chars(&text))
+        }
+        "dbstack" => {
+            let mut skip = 0;
+            let mut full = false;
+            for v in a {
+                match v {
+                    v if v.is_text() => {
+                        let t = v.text()?;
+                        match t.parse::<usize>() {
+                            Ok(n) => skip = n,
+                            Err(_) if t.eq_ignore_ascii_case("-completenames") => full = true,
+                            Err(_) => return rt("Unknown option."),
+                        }
+                    }
+                    v => skip = v.as_usize()?,
+                }
+            }
+            let frames: Vec<_> = it.error_stack().into_iter().skip(skip).collect();
+            if nargout == 0 {
+                for (k, f) in frames.iter().enumerate() {
+                    it.emit(crate::interp::OutputKind::Text(format!("{} In {} (line {})\n", if k == 0 { ">" } else { " " }, f.name, f.line)));
+                }
+                return none();
+            }
+            let file = |path: &str| match std::path::Path::new(path).file_name() {
+                Some(n) if !full => n.to_string_lossy().to_string(),
+                _ => path.to_string(),
+            };
+            let elems: Vec<Vec<Value>> = frames.iter().map(|f| vec![Value::chars(&file(&f.file)), Value::chars(&f.name), Value::num(f.line as f64)]).collect();
+            let st = StructArray { dims: vec![elems.len(), 1], fields: vec!["file".into(), "name".into(), "line".into()], elems };
+            Ok(Some(vec![Value::Struct(st), Value::num(1.0)]))
         }
         "iskeyword" => match a.first() {
             None => one(Value::Cell(CellArray::col(KEYWORDS.iter().map(|k| Value::chars(k)).collect()))),
@@ -338,17 +378,21 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
             none()
         }
         "clearvars" => {
-            let args = texts(a)?;
+            let mut args = texts(a)?;
+            let global = args.iter().any(|s| s == "-global");
+            args.retain(|s| s != "-global");
             let (keep_pos, regexp) = (args.iter().position(|s| s == "-except"), args.iter().any(|s| s == "-regexp"));
             let (targets, keep): (Vec<String>, Vec<String>) = match keep_pos {
                 Some(p) => (args[..p].iter().filter(|s| *s != "-regexp").cloned().collect(), args[p + 1..].iter().filter(|s| *s != "-regexp").cloned().collect()),
                 None => (args.iter().filter(|s| *s != "-regexp").cloned().collect(), Vec::new()),
             };
             let matches = |pat: &str, n: &str| if regexp { regex_lite_match(pat, n) } else { wildcard(pat, n) };
-            for n in it.var_names() {
+            for n in if global { it.global_names() } else { it.var_names() } {
                 let targeted = targets.is_empty() || targets.iter().any(|t| matches(t, &n));
                 let kept = keep.iter().any(|k| matches(k, &n));
-                if targeted && !kept {
+                if targeted && !kept && global {
+                    it.clear_globals(&[n]);
+                } else if targeted && !kept {
                     it.remove_var(&n);
                 }
             }
@@ -420,6 +464,8 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
                 Some(d) => {
                     let dir = d.text()?;
                     std::env::set_current_dir(&dir).map_err(|_| LangError::new(format!("Unable to change current folder to '{dir}' (Name is nonexistent or not a folder)."), 0))?;
+                    // Functions are looked for in the current folder first.
+                    it.reset_path_cache();
                     if nargout > 0 { one(Value::chars(&old)) } else { none() }
                 }
             }

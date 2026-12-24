@@ -10,11 +10,15 @@ enum Atom {
     Str(String),
 }
 
+#[derive(Clone)]
 struct Spec {
     flags: String,
     width: Option<usize>,
     precision: Option<usize>,
     conv: char,
+    /// `*` for the width or the precision: the value comes from the arguments.
+    star_width: bool,
+    star_precision: bool,
 }
 
 enum Seg {
@@ -90,6 +94,11 @@ fn parse_format(fmt: &str) -> Vec<Seg> {
         if !w.is_empty() {
             width = w.parse().ok();
         }
+        let star_width = w.is_empty() && chars.get(i) == Some(&'*');
+        if star_width {
+            i += 1;
+        }
+        let mut star_precision = false;
         let mut precision = None;
         if chars.get(i) == Some(&'.') {
             i += 1;
@@ -103,6 +112,10 @@ fn parse_format(fmt: &str) -> Vec<Seg> {
                 }
             }
             precision = Some(p.parse().unwrap_or(0));
+            if p.is_empty() && chars.get(i) == Some(&'*') {
+                star_precision = true;
+                i += 1;
+            }
         }
         // Length modifiers are accepted and ignored.
         while matches!(chars.get(i), Some('l') | Some('h')) {
@@ -114,7 +127,7 @@ fn parse_format(fmt: &str) -> Vec<Seg> {
                 if !lit.is_empty() {
                     segs.push(Seg::Lit(std::mem::take(&mut lit)));
                 }
-                segs.push(Seg::Spec(Spec { flags, width, precision, conv }));
+                segs.push(Seg::Spec(Spec { flags, width, precision, conv, star_width, star_precision }));
             }
             _ => {
                 // Not a valid conversion: keep the text literally.
@@ -240,6 +253,24 @@ pub fn sprintf(fmt: &str, args: &[Value]) -> Result<String, LangError> {
             match s {
                 Seg::Lit(l) => out.push_str(l),
                 Seg::Spec(spec) => {
+                    let mut starred = spec.clone();
+                    if spec.star_width {
+                        if let Some(Atom::Num(w)) = data.get(k) {
+                            // A negative width means left-justified.
+                            if *w < 0.0 {
+                                starred.flags.push('-');
+                            }
+                            starred.width = Some(w.abs() as usize);
+                        }
+                        k += 1;
+                    }
+                    if spec.star_precision {
+                        if let Some(Atom::Num(p)) = data.get(k) {
+                            starred.precision = (*p >= 0.0).then_some(*p as usize);
+                        }
+                        k += 1;
+                    }
+                    let spec = &starred;
                     if k >= data.len() {
                         // Out of data: stop at the first conversion without a value (but
                         // always emit the first pass's leading text when there is no data).
@@ -252,7 +283,7 @@ pub fn sprintf(fmt: &str, args: &[Value]) -> Result<String, LangError> {
                                 format_str(st, spec)
                             } else {
                                 // A char argument to a numeric conversion prints as text.
-                                format_str(st, &Spec { conv: 's', precision: None, flags: spec.flags.clone(), width: spec.width })
+                                format_str(st, &Spec { conv: 's', precision: None, ..spec.clone() })
                             }
                         }
                     };

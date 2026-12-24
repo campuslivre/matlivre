@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use crate::graphics::{ExportFormat, Figure};
 use crate::indexing::{self, to_index_arg};
 use crate::nd::{self, Dims, IndexArg};
 use crate::ops;
+use crate::scope::Scope;
 use crate::value::*;
 
 type R<T> = Result<T, LangError>;
@@ -57,15 +58,36 @@ pub(crate) enum Flow {
     Return,
 }
 
+/// Separates the parts of the names of persistent variables in `global_vars`.
+const PERSISTENT: char = '\u{1f}';
+
 struct Frame {
     vars: HashMap<String, Value>,
-    globals: HashSet<String>,
+    /// The variables declared `global` or `persistent` here, with their names in `global_vars`.
+    globals: HashMap<String, String>,
     /// The user function running in this frame (for `mfilename`).
     func: Option<String>,
     /// The file whose code runs here (0: none), for resolving its local functions.
     file: usize,
     /// The line of the statement this frame is running (for error stacks).
     line: usize,
+    /// The scope of the running call, when its function is nested or has nested functions; for
+    /// an anonymous function, the scope it was created in.
+    scope: Option<Rc<Scope>>,
+}
+
+impl Frame {
+    fn new(vars: HashMap<String, Value>, func: Option<String>, file: usize, scope: Option<Rc<Scope>>) -> Frame {
+        Frame { vars, globals: HashMap::new(), func, file, line: 0, scope }
+    }
+
+    /// Whether this frame's `name` is the variable of that name of the call `owner`.
+    fn holds(&self, name: &str, owner: &Rc<Scope>) -> bool {
+        // (An anonymous function has its own copies of what it captured.)
+        let Some(s) = self.scope.as_ref().filter(|_| self.func.is_some()) else { return false };
+        let levels = s.func.outer_vars.iter().find(|(n, _)| n == name).map_or(0, |(_, k)| *k);
+        s.out(levels).is_some_and(|s| Rc::ptr_eq(s, owner))
+    }
 }
 
 /// Where a function's code comes from: the file's name (without extension), its path, and
@@ -99,9 +121,27 @@ pub struct Interpreter {
     /// The functions of each loaded file by name, visible only to that file's code.
     file_locals: HashMap<usize, HashMap<String, Rc<Function>>>,
     next_file: usize,
-    path_scripts: HashMap<String, Rc<Program>>,
+    /// The path of each loaded function or class file, by file id (for `mfilename`).
+    file_paths: HashMap<usize, PathBuf>,
+    /// The class whose methods a file holds (the classdef file, the other files of its `@`
+    /// folder and their `private` functions), by file id: code of these files indexes objects
+    /// of the class directly, not through its `subsref`/`subsasgn`.
+    class_files: HashMap<usize, String>,
+    /// The `private` folder the functions of a file can call into, by file id.
+    file_private: HashMap<usize, Rc<PathBuf>>,
+    /// The functions loaded from `private` folders (None: no such file).
+    private_functions: HashMap<(Rc<PathBuf>, String), Option<Rc<Function>>>,
+    /// Whether a loaded user class overloads indexing (`subsref`, `subsasgn`).
+    overloaded_indexing: bool,
+    builtin_overrides: HashSet<String>,
+    /// Script files read from the search path, with their file ids.
+    path_scripts: HashMap<String, (usize, Rc<Program>)>,
+    /// The script files running, by the number of frames under them, and their file ids.
+    running_scripts: Vec<(usize, usize)>,
     classes: HashMap<String, Rc<ClassDef>>,
     not_on_path: HashSet<String>,
+    /// Why the function files that could not be read as code could not, by name.
+    syntax_errors: HashMap<String, String>,
     /// Class whose method is executing (for `obj@Super` and `method@Super`).
     class_stack: Vec<Rc<ClassDef>>,
     pub format: NumFormat,
@@ -176,7 +216,7 @@ impl Default for Interpreter {
 impl Interpreter {
     pub fn new() -> Self {
         Self {
-            base: Frame { vars: HashMap::new(), globals: HashSet::new(), func: None, file: 0, line: 0 },
+            base: Frame::new(HashMap::new(), None, 0, None),
             frames: Vec::new(),
             global_vars: HashMap::new(),
             functions: HashMap::new(),
@@ -185,9 +225,17 @@ impl Interpreter {
             path_functions: HashMap::new(),
             file_locals: HashMap::new(),
             next_file: 0,
+            file_paths: HashMap::new(),
+            class_files: HashMap::new(),
+            file_private: HashMap::new(),
+            private_functions: HashMap::new(),
+            overloaded_indexing: false,
+            builtin_overrides: HashSet::new(),
             path_scripts: HashMap::new(),
+            running_scripts: Vec::new(),
             classes: HashMap::new(),
             not_on_path: HashSet::new(),
+            syntax_errors: HashMap::new(),
             class_stack: Vec::new(),
             format: NumFormat::Short,
             capturing: 0,
@@ -276,17 +324,22 @@ impl Interpreter {
 
     pub fn add_path(&mut self, dir: PathBuf) {
         if !self.search_path.contains(&dir) {
+            self.list_builtin_overrides(std::slice::from_ref(&dir));
             self.search_path.insert(0, dir);
         }
         self.not_on_path.clear();
     }
 
     pub fn reset_path_cache(&mut self) {
+        self.builtin_overrides.clear();
+        self.list_builtin_overrides(&self.searched_folders());
         self.path_functions.clear();
         // `file_locals` is kept: it holds the local functions of files that may still be
         // running (a function that calls `addpath` must still reach its own local
         // functions), and file ids are never reused, so its entries cannot go stale.
         self.path_scripts.clear();
+        self.syntax_errors.clear();
+        self.private_functions.clear();
         self.classes.clear();
         self.not_on_path.clear();
     }
@@ -476,31 +529,50 @@ impl Interpreter {
 
     /// True when a user function (not a builtin) with this name is defined.
     pub(crate) fn user_function_defined(&self, name: &str) -> bool {
-        self.functions.contains_key(name)
+        self.functions.contains_key(name) || self.overrides_builtin(name)
+    }
+
+    /// Whether a file on the search path has the name of a built-in function: it is called
+    /// instead of it, as the user's folders come before MATLAB's own on the path.
+    pub(crate) fn overrides_builtin(&self, name: &str) -> bool {
+        self.builtin_overrides.contains(name)
+    }
+
+    /// Lists the files on the search path with the name of a built-in function (after the
+    /// path changes).
+    fn list_builtin_overrides(&mut self, dirs: &[PathBuf]) {
+        for dir in dirs {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let file = e.file_name();
+                if let Some(stem) = file.to_str().and_then(|f| f.strip_suffix(".m")).filter(|s| crate::builtins::exists(s)) {
+                    self.builtin_overrides.insert(stem.to_string());
+                }
+            }
+        }
     }
 
     pub fn get_var(&self, name: &str) -> Option<&Value> {
         let f = self.frame();
-        if f.globals.contains(name) {
-            self.global_vars.get(name)
-        } else {
-            f.vars.get(name)
+        match f.globals.get(name) {
+            Some(g) => self.global_vars.get(g),
+            None => f.vars.get(name),
         }
     }
 
     pub fn set_var(&mut self, name: &str, v: Value) {
-        if self.frame().globals.contains(name) {
-            self.global_vars.insert(name.to_string(), v);
-        } else {
-            self.frame_mut().vars.insert(name.to_string(), v);
-        }
+        match self.frame().globals.get(name) {
+            Some(g) => self.global_vars.insert(g.clone(), v),
+            None => self.frame_mut().vars.insert(name.to_string(), v),
+        };
     }
 
     fn get_var_mut(&mut self, name: &str) -> Option<&mut Value> {
-        let v = if self.frame().globals.contains(name) {
-            self.global_vars.get_mut(name)
-        } else {
-            self.frame_mut().vars.get_mut(name)
+        let v = match self.frames.last_mut().unwrap_or(&mut self.base) {
+            f if f.globals.is_empty() => f.vars.get_mut(name),
+            f => match f.globals.get(name) {
+                Some(g) => self.global_vars.get_mut(g),
+                None => f.vars.get_mut(name),
+            },
         };
         if let Some(Value::Num(m)) = v {
             m.csc.clear();
@@ -509,10 +581,9 @@ impl Interpreter {
     }
 
     fn take_var(&mut self, name: &str) -> Option<Value> {
-        let mut v = if self.frame().globals.contains(name) {
-            self.global_vars.remove(name)
-        } else {
-            self.frame_mut().vars.remove(name)
+        let mut v = match self.frame().globals.get(name).cloned() {
+            Some(g) => self.global_vars.remove(&g),
+            None => self.frame_mut().vars.remove(name),
         };
         if let Some(Value::Num(m)) = &mut v {
             m.csc.clear();
@@ -520,7 +591,13 @@ impl Interpreter {
         v
     }
 
+    /// `clear name`. A global variable leaves the workspace but keeps its value, for the other
+    /// functions that declare it.
     pub(crate) fn remove_var(&mut self, name: &str) {
+        if self.frame().globals.get(name).is_some_and(|g| g == name) {
+            self.frame_mut().globals.remove(name);
+            return;
+        }
         if let Some(v) = self.take_var(name) {
             crate::builtins_validate::run_cleanup(self, &v);
         }
@@ -537,12 +614,43 @@ impl Interpreter {
     pub(crate) fn var_names_with_globals(&self) -> Vec<String> {
         let f = self.frame();
         let mut v: Vec<String> = f.vars.keys().cloned().collect();
-        v.extend(f.globals.iter().filter(|g| self.global_vars.contains_key(g.as_str()) && !f.vars.contains_key(g.as_str())).cloned());
+        v.extend(f.globals.iter().filter(|(n, g)| self.global_vars.contains_key(g.as_str()) && !f.vars.contains_key(n.as_str())).map(|(n, _)| n.clone()));
         v.sort();
         v
     }
 
+    /// The variables declared `global` in the workspace.
+    pub(crate) fn global_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.frame().globals.iter().filter(|(n, g)| n == g).map(|(n, _)| n.clone()).collect();
+        v.sort();
+        v
+    }
+
+    /// `clear global names`: removes global variables from every workspace (all when `names`
+    /// is empty).
+    pub(crate) fn clear_globals(&mut self, names: &[String]) {
+        let gone = |g: &str| !g.contains(PERSISTENT) && (names.is_empty() || names.iter().any(|n| n == g));
+        self.global_vars.retain(|g, _| !gone(g));
+        for f in self.frames.iter_mut().chain([&mut self.base]) {
+            f.globals.retain(|_, g| !gone(g));
+        }
+    }
+
+    /// The name in `global_vars` of the running function's persistent variable `name`. It is
+    /// made from the function's file, so that it lasts when the file is read again after the
+    /// search path changes.
+    fn persistent_key(&self, name: &str) -> String {
+        let f = self.frame();
+        let file = self.file_paths.get(&f.file).map(|p| p.display().to_string()).unwrap_or_default();
+        let func = match &f.scope {
+            Some(s) => std::iter::successors(Some(s), |s| s.outer.as_ref()).map(|s| s.func.name.as_str()).collect::<Vec<_>>().join("/"),
+            None => f.func.clone().unwrap_or_default(),
+        };
+        format!("{file}{PERSISTENT}{func}{PERSISTENT}{name}")
+    }
+
     pub(crate) fn clear_current_scope(&mut self) {
+        self.frame_mut().globals.retain(|n, g| n != g);
         let vars: Vec<Value> = self.frame_mut().vars.drain().map(|(_, v)| v).collect();
         for v in &vars {
             crate::builtins_validate::run_cleanup(self, v);
@@ -573,6 +681,11 @@ impl Interpreter {
 
     // ---- search path -------------------------------------------------------------------
 
+    /// The folders searched for a file, in order: the current folder, then the search path.
+    fn searched_folders(&self) -> Vec<PathBuf> {
+        std::env::current_dir().into_iter().chain(self.search_path.iter().cloned()).collect()
+    }
+
     fn read_path_file(&self, name: &str) -> Option<(PathBuf, String)> {
         if name.contains('.') {
             return self.read_package_file(name);
@@ -580,7 +693,7 @@ impl Interpreter {
         if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
             return None;
         }
-        for dir in &self.search_path {
+        for dir in &self.searched_folders() {
             let p = dir.join(format!("{name}.m"));
             if let Ok(src) = std::fs::read_to_string(&p) {
                 return Some((p, src));
@@ -602,7 +715,7 @@ impl Interpreter {
             return None;
         }
         let (last, pkgs) = parts.split_last()?;
-        for dir in &self.search_path {
+        for dir in &self.searched_folders() {
             let mut p = dir.clone();
             for pkg in pkgs {
                 p.push(format!("+{pkg}"));
@@ -637,39 +750,183 @@ impl Interpreter {
             self.not_on_path.insert(name.to_string());
             return None;
         };
+        if crate::class::is_classdef(&src) {
+            return None;
+        }
+        let mut prog = match crate::parser::parse(&src) {
+            Ok(p) => p,
+            Err(e) => {
+                let file = file.file_name().unwrap_or_default().to_string_lossy();
+                self.syntax_errors.insert(name.to_string(), format!("File: {file} Line: {} Column: {}\n{}", e.line, e.column, e.message));
+                return None;
+            }
+        };
+        let id = self.register_file(&file, &src, &mut prog.functions);
+        // A file with statements outside its functions is a script with local functions.
+        let script = !prog.body.is_empty() || prog.functions.is_empty();
+        if !prog.functions.is_empty() {
+            self.local_groups.push((!script, prog.functions.iter().map(|f| f.name.clone()).collect()));
+        }
+        if script {
+            self.path_scripts.insert(name.to_string(), (id, Rc::new(prog)));
+            return None;
+        }
+        let main = prog.functions[0].clone();
+        self.path_functions.insert(name.to_string(), main.clone());
+        Some(main)
+    }
+
+    /// Runs `f`, the statements of the script file `id`, in the current workspace.
+    fn in_script<T>(&mut self, id: usize, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.running_scripts.push((self.frames.len(), id));
+        let r = f(self);
+        self.running_scripts.pop();
+        r
+    }
+
+    /// Gives the functions of a file just read their file id, and records what running them
+    /// needs: each other (local functions), the `private` folder next to the file, and the
+    /// source for error reports.
+    fn register_file(&mut self, file: &Path, src: &str, functions: &mut [Rc<Function>]) -> usize {
+        self.next_file += 1;
+        let id = self.next_file;
+        fn mark(functions: &mut [Rc<Function>], id: usize) {
+            for f in functions.iter_mut().filter_map(Rc::get_mut) {
+                f.file = id;
+                mark(&mut f.nested, id);
+            }
+        }
+        mark(functions, id);
+        self.file_locals.insert(id, functions.iter().map(|f| (f.name.clone(), f.clone())).collect());
         let code = CodeSource {
             stem: file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
             path: file.display().to_string(),
             lines: Rc::new(src.lines().map(str::to_string).collect()),
         };
-        if crate::class::is_classdef(&src) {
-            return None;
-        }
-        let mut prog = crate::parser::parse(&src).ok()?;
-        if prog.functions.is_empty() {
-            self.path_scripts.insert(name.to_string(), Rc::new(prog));
-            return None;
-        }
-        self.next_file += 1;
-        let file_id = self.next_file;
-        for f in prog.functions.iter_mut() {
-            if let Some(m) = Rc::get_mut(f) {
-                m.file = file_id;
-            }
-        }
-        let main = prog.functions[0].clone();
-        self.file_locals.insert(file_id, prog.functions.iter().map(|f| (f.name.clone(), f.clone())).collect());
-        for f in &prog.functions {
+        for f in functions.iter() {
             self.code_sources.entry(f.name.clone()).or_insert_with(|| code.clone());
         }
-        self.local_groups.push((true, prog.functions.iter().map(|f| f.name.clone()).collect()));
-        // Calls from the file resolve its own functions first (`file_locals`); the global
-        // entry only serves handles to a local function used from another file.
-        for f in &prog.functions[1..] {
-            self.path_functions.entry(f.name.clone()).or_insert_with(|| f.clone());
+        if let Some(dir) = file.parent() {
+            // Functions in a private folder see each other.
+            let private = if dir.file_name().is_some_and(|n| n == "private") { dir.to_path_buf() } else { dir.join("private") };
+            if private.is_dir() {
+                self.file_private.insert(id, Rc::new(private));
+            }
         }
-        self.path_functions.insert(name.to_string(), main.clone());
-        Some(main)
+        self.file_paths.insert(id, file.to_path_buf());
+        id
+    }
+
+    /// `clear name`: the function or script (`f`, `pkg.f`, `+pkg/f`) is read again from its file
+    /// at its next call, so a file rewritten since takes effect. `clear functions` does so for
+    /// all of them.
+    pub(crate) fn forget_function(&mut self, name: &str) {
+        if name == "functions" {
+            self.reset_path_cache();
+            self.global_vars.retain(|g, _| !g.contains(PERSISTENT));
+            return;
+        }
+        let name = name.strip_suffix(".m").unwrap_or(name).replace(['/', '\\'], ".").replace('+', "");
+        // Its persistent variables, and those of the other functions of its file, start again.
+        let file = self.path_functions.get(&name).map(|f| f.file).or_else(|| self.path_scripts.get(&name).map(|s| s.0)).and_then(|id| self.file_paths.get(&id)).map(|p| p.display().to_string());
+        let of_it = |g: &str| match (&file, g.split_once(PERSISTENT)) {
+            (Some(p), Some((file, _))) => file == p,
+            (None, Some(("", rest))) => rest.split(PERSISTENT).next() == Some(name.as_str()),
+            _ => false,
+        };
+        self.global_vars.retain(|g, _| !of_it(g));
+        self.path_functions.remove(&name);
+        self.path_scripts.remove(&name);
+        self.syntax_errors.remove(&name);
+        self.not_on_path.remove(&name);
+    }
+
+    /// The function `name` in the `private` folder that code of `file` can call into.
+    fn private_function(&mut self, file: usize, name: &str) -> Option<Rc<Function>> {
+        let dir = self.file_private.get(&file)?.clone();
+        let key = (dir, name.to_string());
+        if let Some(f) = self.private_functions.get(&key) {
+            return f.clone();
+        }
+        let load = |it: &mut Self| {
+            let path = key.0.join(format!("{name}.m"));
+            let src = std::fs::read_to_string(&path).ok()?;
+            let mut prog = crate::parser::parse(&src).ok()?;
+            let id = it.register_file(&path, &src, &mut prog.functions);
+            if let Some(c) = it.class_files.get(&file).cloned() {
+                it.class_files.insert(id, c);
+            }
+            prog.functions.first().cloned()
+        };
+        let f = load(self);
+        self.private_functions.insert(key, f.clone());
+        f
+    }
+
+    /// A handle to the function that `name` calls here. One that only this file's code can call
+    /// (nested, local or private) is bound to the handle, which works wherever it is called.
+    pub(crate) fn function_handle(&mut self, name: &str) -> FuncValue {
+        if let Some((f, scope)) = self.frame().scope.as_ref().and_then(|s| s.find(name)) {
+            return FuncValue::Bound { f, scope: Some(scope) };
+        }
+        let file = self.cur_file();
+        let local = if file == 0 { self.functions.get(name) } else { self.file_locals.get(&file).and_then(|m| m.get(name)) };
+        match local.cloned().or_else(|| self.private_function(file, name)) {
+            Some(f) => FuncValue::Bound { f, scope: None },
+            None => FuncValue::Named(name.to_string()),
+        }
+    }
+
+    /// The path of the file a function was read from.
+    pub(crate) fn path_of(&self, f: &Function) -> String {
+        self.file_paths.get(&f.file).map(|p| p.display().to_string()).unwrap_or_default()
+    }
+
+    /// The path of the file whose code is running, for `mfilename` (None at the command line).
+    pub(crate) fn running_file(&self) -> Option<PathBuf> {
+        match self.file_paths.get(&self.cur_file()) {
+            Some(p) => Some(p.clone()),
+            None if self.script_path.is_empty() => (!self.script_name.is_empty()).then(|| PathBuf::from(&self.script_name)),
+            None => Some(PathBuf::from(&self.script_path)),
+        }
+    }
+
+    /// The class whose code is running (`mfilename('class')`).
+    pub(crate) fn running_class(&self) -> Option<String> {
+        self.class_files.get(&self.cur_file()).cloned()
+    }
+
+    /// The methods in the other files of a class folder (`@name/method.m`).
+    fn class_folder_methods(&mut self, class: &str, dir: &Path) -> Vec<crate::class::MethodDef> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        files.retain(|p| p.extension().is_some_and(|x| x == "m") && p.file_stem().is_some_and(|s| s != class));
+        files.sort();
+        let mut out = Vec::new();
+        for path in files {
+            let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let Ok(src) = std::fs::read_to_string(&path) else { continue };
+            let mut prog = match crate::parser::parse(&src) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.emit(OutputKind::Warning(format!("Could not load method '{stem}' of class '{class}': {} (line {})", e.message, e.line)));
+                    continue;
+                }
+            };
+            // A method is called by its file's name.
+            match prog.functions.first_mut().and_then(Rc::get_mut) {
+                Some(f) => f.name = stem,
+                None => continue,
+            }
+            let id = self.register_file(&path, &src, &mut prog.functions);
+            self.class_files.insert(id, class.to_string());
+            // The method is reached through its objects only: `isempty(x)` in @c/isempty.m is
+            // the built-in function when `x` is not a `c`.
+            if let Some(locals) = self.file_locals.get_mut(&id) {
+                locals.remove(&prog.functions[0].name);
+            }
+            out.push(crate::class::MethodDef { func: prog.functions[0].clone(), is_static: false });
+        }
+        out
     }
 
     /// Loads (once) a classdef class from the search path, with its superclasses.
@@ -684,14 +941,14 @@ impl Interpreter {
         if self.not_on_path.contains(name) || self.path_functions.contains_key(name) {
             return None;
         }
-        let Some((_, src)) = self.read_path_file(name) else {
+        let Some((file, src)) = self.read_path_file(name) else {
             self.not_on_path.insert(name.to_string());
             return None;
         };
         if !crate::class::is_classdef(&src) {
             return None;
         }
-        let ast = match crate::class::parse_classdef(&src) {
+        let mut ast = match crate::class::parse_classdef(&src) {
             Ok(a) => a,
             Err(e) => {
                 self.emit(OutputKind::Warning(format!("Could not load class '{name}': {}", e.message)));
@@ -712,7 +969,20 @@ impl Interpreter {
                 }
             }
         }
+        let mut functions: Vec<Rc<Function>> = ast.methods.iter().map(|m| m.func.clone()).collect();
+        // (register_file needs the only reference to each function.)
+        let statics: Vec<bool> = ast.methods.drain(..).map(|m| m.is_static).collect();
+        let id = self.register_file(&file, &src, &mut functions);
+        // Methods are found through the class, not as local functions of its file.
+        self.file_locals.remove(&id);
+        self.class_files.insert(id, ast.name.clone());
+        ast.methods = functions.into_iter().zip(statics).map(|(func, is_static)| crate::class::MethodDef { func, is_static }).collect();
+        if let Some(dir) = file.parent().filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy() == format!("@{name}"))) {
+            let more = self.class_folder_methods(name, dir);
+            ast.methods.extend(more);
+        }
         let def = Rc::new(ClassDef::build(ast, &supers));
+        self.overloaded_indexing |= ["subsref", "subsasgn"].iter().any(|m| def.method(m).is_some_and(|f| f.file != 0));
         self.classes.insert(name.to_string(), def.clone());
         Some(def)
     }
@@ -838,14 +1108,17 @@ impl Interpreter {
     /// `run(name)`: a script found on the search path (or at a path) run in the current
     /// workspace.
     pub(crate) fn run_script(&mut self, name: &str) -> R<()> {
-        let src = match self.read_path_file(name) {
-            Some((_, src)) => src,
+        let (file, src) = match self.read_path_file(name) {
+            Some(found) => found,
             None => {
                 let p = if name.ends_with(".m") { name.to_string() } else { format!("{name}.m") };
-                std::fs::read_to_string(&p).map_err(|_| LangError::new(format!("RUN cannot execute the file '{name}'. RUN requires a valid MATLAB script"), 0))?
+                let src = std::fs::read_to_string(&p).map_err(|_| LangError::new(format!("RUN cannot execute the file '{name}'. RUN requires a valid MATLAB script"), 0))?;
+                (std::path::absolute(&p).unwrap_or_else(|_| p.into()), src)
             }
         };
-        self.eval_text(&src, 0).map(|_| ())
+        let mut prog = crate::parser::parse(&src)?;
+        let id = self.register_file(&file, &src, &mut prog.functions);
+        self.in_script(id, |it| it.eval_program(&prog, 0)).map(|_| ())
     }
 
     // ---- statements --------------------------------------------------------------------
@@ -882,7 +1155,7 @@ impl Interpreter {
     }
 
     /// The call stack, innermost first: each function frame with its line, then the script.
-    fn error_stack(&self) -> Vec<crate::error::ErrFrame> {
+    pub(crate) fn error_stack(&self) -> Vec<crate::error::ErrFrame> {
         let mut out = Vec::new();
         for f in self.frames.iter().rev() {
             // The wrappers of MException's own methods (throw, rethrow, ...) are not frames.
@@ -1091,7 +1364,10 @@ impl Interpreter {
                         self.assign_resolved(name, &resolved, v)?;
                     } else {
                         let v = self.eval(rhs)?;
-                        self.assign(&lhs[0], v)?;
+                        let literal = matches!(rhs, Expr::Matrix(rows) if rows.iter().all(Vec::is_empty));
+                        if literal || !self.assign_empty_value(name, chain, &v)? {
+                            self.assign(&lhs[0], v)?;
+                        }
                     }
                 } else {
                     self.assign_outputs(lhs, rhs)?;
@@ -1181,13 +1457,21 @@ impl Interpreter {
             StmtKind::Global(names) => {
                 for n in names {
                     let local = self.frame_mut().vars.remove(n);
-                    self.frame_mut().globals.insert(n.clone());
+                    self.frame_mut().globals.insert(n.clone(), n.clone());
                     let slot = self.global_vars.entry(n.clone()).or_insert_with(Value::empty);
                     if let Some(v) = local {
                         if matches!(slot, Value::Num(m) if m.is_empty()) {
                             *slot = v;
                         }
                     }
+                }
+            }
+            StmtKind::Persistent(names) => {
+                for n in names {
+                    let key = self.persistent_key(n);
+                    self.global_vars.entry(key.clone()).or_insert_with(Value::empty);
+                    self.frame_mut().vars.remove(n);
+                    self.frame_mut().globals.insert(n.clone(), key);
                 }
             }
             StmtKind::Break => return Ok(Flow::Break),
@@ -1214,12 +1498,17 @@ impl Interpreter {
         if let Expr::Range(a, step, b) = iter {
             let start_v = self.eval(a)?;
             if matches!(start_v, Value::Num(_)) {
-                let start = start_v.scalar()?;
-                let step = match step {
-                    Some(s) => self.eval(s)?.scalar()?,
-                    None => 1.0,
+                let step_v = match step {
+                    Some(s) => self.eval(s)?,
+                    None => Value::num(1.0),
                 };
-                let stop = self.eval(b)?.scalar()?;
+                let stop_v = self.eval(b)?;
+                // An empty operand (`1:[]`) makes an empty range, so the loop does not run.
+                let (start, step, stop) = if [&start_v, &step_v, &stop_v].iter().any(|v| v.numel() == 0) {
+                    (1.0, 1.0, 0.0)
+                } else {
+                    (start_v.scalar()?, step_v.scalar()?, stop_v.scalar()?)
+                };
                 let n = range_count(start, step, stop);
                 if n == 0 {
                     // MATLAB leaves the loop variable empty (1×0) when the loop never runs.
@@ -1292,6 +1581,24 @@ impl Interpreter {
         self.assign_resolved(name, &resolved, rhs)
     }
 
+    /// `A(idx) = x` where `x` is a 0-by-0 value but not the literal `[]`: only the literal
+    /// deletes elements, so this must select nothing, and leaves a numeric array as it was
+    /// (`A(rows, cols) = eye(0)`). Returns false for any other assignment.
+    fn assign_empty_value(&mut self, name: &str, chain: &[Accessor], v: &Value) -> R<bool> {
+        let Some((Accessor::Paren(_), _)) = chain.split_last() else { return Ok(false) };
+        if !matches!(v, Value::Num(m) if m.dims == [0, 0] && m.kind != Kind::Char) {
+            return Ok(false);
+        }
+        let resolved = self.resolve_chain(name, chain)?;
+        let Some((Resolved::Paren(idx), prefix)) = resolved.split_last() else { return Ok(false) };
+        let dims = match self.sub_ref(name, prefix) {
+            Some(Value::Num(m)) => m.dims.clone(),
+            _ => return Ok(false),
+        };
+        nd::assign_plan(&dims, idx, &[0, 0])?;
+        Ok(true)
+    }
+
     /// The subscripts of the target of a simple assignment (no brackets), which names one
     /// element.
     fn resolve_simple(&mut self, name: &str, chain: &[Accessor]) -> R<Vec<Resolved>> {
@@ -1315,13 +1622,27 @@ impl Interpreter {
     /// it indexes (for `end`).
     fn resolve_chain(&mut self, name: &str, chain: &[Accessor]) -> R<Vec<Resolved>> {
         let mut resolved = Vec::with_capacity(chain.len());
+        let mut overloaded = false;
         for (k, acc) in chain.iter().enumerate() {
+            if self.overloaded_indexing {
+                overloaded = overloaded || self.sub_ref(name, &resolved[..k]).is_some_and(|v| self.indexing_method(v, "subsasgn").is_some());
+            }
             let r = match acc {
                 Accessor::Field(f) => Resolved::Field(f.clone()),
                 Accessor::DynField(e) => Resolved::Field(self.eval(e)?.text()?),
                 Accessor::Paren(args) | Accessor::Brace(args) => {
-                    let (dims, is_table) = self.sub_info(name, &resolved[..k]);
                     let paren = matches!(acc, Accessor::Paren(_));
+                    if overloaded {
+                        // An overloaded subsasgn takes the subscripts as they are written.
+                        let dims = match self.sub_ref(name, &resolved[..k]).cloned() {
+                            Some(v) if args.iter().any(uses_end) => self.end_dims(&v, args.len())?,
+                            _ => vec![1, 1],
+                        };
+                        let vals = self.eval_subscript_values(args, &dims)?;
+                        resolved.push(if paren { Resolved::TableParen(vals) } else { Resolved::TableBrace(vals) });
+                        continue;
+                    }
+                    let (dims, is_table) = self.sub_info(name, &resolved[..k]);
                     if is_table {
                         let vals = self.eval_raw_args(args, &dims)?;
                         if paren { Resolved::TableParen(vals) } else { Resolved::TableBrace(vals) }
@@ -1480,7 +1801,7 @@ impl Interpreter {
     /// Assigns `rhs` to the target `name` reached through the subscripts `resolved`.
     fn assign_resolved(&mut self, name: &str, resolved: &[Resolved], rhs: Value) -> R<()> {
         // Hot paths mutate the variable in place (no copy of large arrays per assignment).
-        let rhs = if self.frame().globals.contains(name) {
+        let rhs = if self.frame().globals.contains_key(name) {
             rhs
         } else {
             match self.frame_mut().vars.get_mut(name) {
@@ -1554,6 +1875,22 @@ impl Interpreter {
         let Some((first, rest)) = chain.split_first() else {
             return Ok(rhs);
         };
+        if let Some(obj @ Value::Object(o)) = &cur {
+            if let Some(f) = self.indexing_method(obj, "subsasgn") {
+                let subs = chain
+                    .iter()
+                    .map(|r| match r {
+                        Resolved::Field(f) => Ok((".", Value::chars(f))),
+                        Resolved::TableParen(v) => Ok(("()", Value::Cell(CellArray::row(v.clone())))),
+                        Resolved::TableBrace(v) => Ok(("{}", Value::Cell(CellArray::row(v.clone())))),
+                        Resolved::Paren(ix) => Ok(("()", Value::Cell(CellArray::row(ix.iter().map(index_value).collect())))),
+                        Resolved::Brace(ix) => Ok(("{}", Value::Cell(CellArray::row(ix.iter().map(index_value).collect())))),
+                    })
+                    .collect::<R<Vec<_>>>()?;
+                let class = o.class.clone();
+                return self::first(self.call_method(&f, &class, vec![obj.clone(), subs_struct(subs), rhs], 1)?, "subsasgn");
+            }
+        }
         match first {
             Resolved::Field(f) => match cur {
                 None => {
@@ -1815,6 +2152,12 @@ If you want to design a new filter with different specifications, use the design
                     None => None,
                 };
                 let stop = self.eval(b)?;
+                if matches!(start, Value::Object(_)) || matches!(stop, Value::Object(_)) {
+                    let operands: Vec<Value> = [Some(start.clone()), step_v.clone(), Some(stop.clone())].into_iter().flatten().collect();
+                    if let Some((f, class)) = self.operator_method(&operands, "colon") {
+                        return first(self.call_method(&f, &class, operands, 1)?, "colon");
+                    }
+                }
                 if matches!(start, Value::Time(_)) || matches!(step_v, Some(Value::Time(_))) {
                     return crate::time::range(&start, step_v.as_ref(), &stop);
                 }
@@ -1831,6 +2174,9 @@ If you want to design a new filter with different specifications, use the design
                     })
                     .collect();
                 let kind = kinds.iter().copied().find(|k| k.is_int()).or_else(|| kinds.first().copied()).unwrap_or(Kind::Double);
+                if [Some(&start), step_v.as_ref(), Some(&stop)].into_iter().flatten().any(|v| v.numel() == 0) {
+                    return Ok(Value::Num(Matrix::new(1, 0, Vec::new()).cast_to(kind)));
+                }
                 let start = start.scalar()?;
                 let step = match step_v {
                     Some(s) => s.scalar()?,
@@ -1864,9 +2210,9 @@ If you want to design a new filter with different specifications, use the design
                         }
                     }
                 }
-                Ok(Value::Func(FuncValue::Anon { f: f.clone(), captured: Rc::new(captured) }))
+                Ok(Value::Func(FuncValue::Anon { f: f.clone(), captured: Rc::new(captured), file: self.cur_file(), scope: self.frame().scope.clone() }))
             }
-            Expr::FuncHandle(n) => Ok(Value::Func(FuncValue::Named(n.clone()))),
+            Expr::FuncHandle(n) => Ok(Value::Func(self.function_handle(n))),
             _ => {
                 let mut v = self.eval_multi(e, 1)?;
                 if v.is_empty() {
@@ -1995,6 +2341,9 @@ If you want to design a new filter with different specifications, use the design
             }
             Expr::SuperRef { name, class } => self.super_call(name, class, Vec::new(), nargout),
             Expr::Index(base, args) => {
+                if let Some(r) = self.overloaded_subsref(e, nargout)? {
+                    return Ok(r);
+                }
                 // Calling a symbolic function, f(3) or f(a, b).
                 if let Expr::Ident(name) = base.as_ref() {
                     if matches!(self.get_var(name), Some(Value::Sym(s)) if !s.args.is_empty()) {
@@ -2080,6 +2429,9 @@ If you want to design a new filter with different specifications, use the design
                 self.index_into(bv, args, nargout)
             }
             Expr::CellIndex(base, args) => {
+                if let Some(r) = self.overloaded_subsref(e, nargout)? {
+                    return Ok(r);
+                }
                 if let Some((name, field)) = var_ref(base) {
                     let dims = match self.var_at(name, field) {
                         Some(Value::Cell(c)) => Some(c.dims.clone()),
@@ -2106,6 +2458,9 @@ If you want to design a new filter with different specifications, use the design
                 Ok(pos.into_iter().map(|p| c.data[p].clone()).collect())
             }
             Expr::Field(base, f) => {
+                if let Some(r) = self.overloaded_subsref(e, nargout)? {
+                    return Ok(r);
+                }
                 if let Some(full) = self.package_function(e) {
                     return self.call_function(&full, Vec::new(), nargout);
                 }
@@ -2146,6 +2501,9 @@ If you want to design a new filter with different specifications, use the design
                 Ok(vec![self.member(&bv, f)?])
             }
             Expr::DynField(base, f) => {
+                if let Some(r) = self.overloaded_subsref(e, nargout)? {
+                    return Ok(r);
+                }
                 let bv = self.eval(base)?;
                 let name = self.eval(f)?.text()?;
                 Ok(vec![self.member(&bv, &name)?])
@@ -2205,6 +2563,156 @@ If you want to design a new filter with different specifications, use the design
         (crate::builtins::exists(&full) || in_package_folder()).then_some(full)
     }
 
+    /// Whether the running code belongs to a class (or to a superclass of it): there its
+    /// objects are indexed directly.
+    fn in_class_code(&self, class: &ClassDef) -> bool {
+        self.class_files.get(&self.cur_file()).is_some_and(|c| *c == class.name || class.is_a(c))
+    }
+
+    /// The user-defined indexing method (`subsref` or `subsasgn`) that indexing `v` calls here.
+    fn indexing_method(&self, v: &Value, method: &str) -> Option<Rc<Function>> {
+        let Value::Object(o) = v else { return None };
+        o.class.method(method).filter(|f| f.file != 0 && !self.in_class_code(&o.class)).cloned()
+    }
+
+    /// Indexing that reaches an object whose class overloads `subsref`: the method gets every
+    /// subscript from the object on (`s.obj{'x'}.data(1)` calls it with `{}`, `.` and `()`).
+    /// None when no such object is on the way.
+    fn overloaded_subsref(&mut self, e: &Expr, nargout: usize) -> R<Option<Vec<Value>>> {
+        if !self.overloaded_indexing {
+            return Ok(None);
+        }
+        // The subscripts, innermost first, down to the variable.
+        let mut links = Vec::new();
+        let mut root = e;
+        while let Expr::Index(b, _) | Expr::CellIndex(b, _) | Expr::Field(b, _) | Expr::DynField(b, _) = root {
+            links.push(root);
+            root = b;
+        }
+        let Expr::Ident(name) = root else { return Ok(None) };
+        links.reverse();
+        let mut path: Vec<Resolved> = Vec::new();
+        let mut found = None;
+        for (k, link) in links.iter().enumerate() {
+            let Some(v) = self.sub_ref(name, &path) else { return Ok(None) };
+            if let Some(f) = self.indexing_method(v, "subsref") {
+                found = Some((k, v.clone(), f));
+                break;
+            }
+            match (*link, v) {
+                (Expr::Field(_, f), Value::Struct(_)) => path.push(Resolved::Field(f.clone())),
+                // A property that is itself such an object.
+                (Expr::Field(_, f), Value::Object(o)) => {
+                    let Some(p) = o.class.prop_index(f).map(|i| o.props.borrow()[i].clone()) else { return Ok(None) };
+                    match self.indexing_method(&p, "subsref") {
+                        Some(f) if k + 1 < links.len() => found = Some((k + 1, p, f)),
+                        _ => return Ok(None),
+                    }
+                    break;
+                }
+                (Expr::CellIndex(b, args), Value::Cell(c)) if k + 1 < links.len() && c.data.iter().any(|x| self.indexing_method(x, "subsref").is_some()) => {
+                    let dims = c.dims.clone();
+                    let idx = self.eval_index_args(args, &dims)?;
+                    if args.iter().any(|a| self.calls_function(a)) {
+                        // The subscripts are evaluated once: go on with their values.
+                        let args = idx.iter().map(index_expr).collect();
+                        let e = links[k + 1..].iter().fold(Expr::CellIndex(b.clone(), args), |e, link| rebased(link, e));
+                        return self.eval_multi(&e, nargout).map(Some);
+                    }
+                    path.push(Resolved::Brace(idx));
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some((first, obj, f)) = found else { return Ok(None) };
+        let mut subs = Vec::new();
+        for (k, link) in links.iter().enumerate().skip(first) {
+            subs.push(match *link {
+                Expr::Field(_, f) => (".", Value::chars(f)),
+                Expr::DynField(_, f) => (".", Value::chars(&self.eval(f)?.text()?)),
+                Expr::Index(_, args) | Expr::CellIndex(_, args) => {
+                    let dims = if !args.iter().any(uses_end) {
+                        vec![1, 1]
+                    } else if k == first {
+                        self.end_dims(&obj, args.len())?
+                    } else {
+                        // The value indexed is the one that the subscripts before give.
+                        let Value::Object(o) = &obj else { return Ok(None) };
+                        let v = self.call_method(&f, &o.class.clone(), vec![obj.clone(), subs_struct(subs.clone())], 1)?;
+                        self.end_dims(&self::first(v, "subsref")?, args.len())?
+                    };
+                    let ty = if matches!(link, Expr::Index(..)) { "()" } else { "{}" };
+                    (ty, Value::Cell(CellArray::row(self.eval_subscript_values(args, &dims)?)))
+                }
+                _ => unreachable!("only subscripts are collected"),
+            });
+        }
+        let Value::Object(o) = &obj else { return Ok(None) };
+        let class = o.class.clone();
+        self.call_method(&f, &class, vec![obj.clone(), subs_struct(subs)], nargout).map(Some)
+    }
+
+    /// Whether evaluating a subscript may call a function (so that doing it twice shows).
+    fn calls_function(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Ident(n) => self.get_var(n).is_none(),
+            Expr::Unary(_, a) | Expr::Field(a, _) => self.calls_function(a),
+            Expr::Binary(_, a, b) | Expr::DynField(a, b) => self.calls_function(a) || self.calls_function(b),
+            Expr::Range(a, s, b) => self.calls_function(a) || s.as_deref().is_some_and(|s| self.calls_function(s)) || self.calls_function(b),
+            Expr::Index(b, args) | Expr::CellIndex(b, args) => self.calls_function(b) || args.iter().any(|a| self.calls_function(a)),
+            Expr::Matrix(rows) => rows.iter().flatten().any(|a| self.calls_function(a)),
+            Expr::Num(_) | Expr::Colon | Expr::End | Expr::Chars(_) => false,
+            _ => true,
+        }
+    }
+
+    /// What `end` stands for in each of `n` subscripts of `v` (the class's `end` method when
+    /// it has one), as the dimensions `eval_subscript_values` takes.
+    fn end_dims(&mut self, v: &Value, n: usize) -> R<Vec<usize>> {
+        if let Value::Object(o) = v {
+            if let Some(f) = o.class.method("end").cloned() {
+                let class = o.class.clone();
+                return (1..=n)
+                    .map(|k| {
+                        let r = self.call_method(&f, &class, vec![v.clone(), Value::num(k as f64), Value::num(n as f64)], 1)?;
+                        Ok(first(r, "end")?.scalar()?.max(0.0) as usize)
+                    })
+                    .collect();
+            }
+        }
+        Ok(v.dims())
+    }
+
+    /// Subscripts as values for an indexing method: `:` as text, comma-separated lists
+    /// expanded, `end` from `dims`.
+    fn eval_subscript_values(&mut self, args: &[Expr], dims: &[usize]) -> R<Vec<Value>> {
+        let n = args.len();
+        let mut out = Vec::with_capacity(n);
+        for (k, a) in args.iter().enumerate() {
+            if matches!(a, Expr::Colon) {
+                out.push(Value::chars(":"));
+                continue;
+            }
+            self.end_stack.push(nd::end_value(dims, k, n) as f64);
+            let v = match a {
+                Expr::CellIndex(..) | Expr::Field(..) => self.eval_multi(a, 1),
+                _ => self.eval(a).map(|v| vec![v]),
+            };
+            self.end_stack.pop();
+            out.extend(v?);
+        }
+        Ok(out)
+    }
+
+    /// The method of a class that overloads concatenation or the colon operator, for operands
+    /// holding an object of that class.
+    fn operator_method(&self, items: &[Value], name: &str) -> Option<(Rc<Function>, Rc<ClassDef>)> {
+        items.iter().find_map(|v| match v {
+            Value::Object(o) => o.class.method(name).filter(|f| f.file != 0).map(|f| (f.clone(), o.class.clone())),
+            _ => None,
+        })
+    }
+
     /// `v(args)`: indexing, or calling a function handle.
     fn index_into(&mut self, bv: Value, args: &[Expr], nargout: usize) -> R<Vec<Value>> {
         match &bv {
@@ -2243,7 +2751,7 @@ If you want to design a new filter with different specifications, use the design
             }
             Value::Object(o) => {
                 // An overloaded subsref receives S = struct('type', '()', 'subs', {args}).
-                if let Some(f) = o.class.method("subsref").cloned() {
+                if let Some(f) = o.class.method("subsref").filter(|_| !self.in_class_code(&o.class)).cloned() {
                     let mut s = StructArray::scalar();
                     s.set("type", Value::chars("()"));
                     s.set("subs", Value::Cell(CellArray::row(self.eval_args(args)?)));
@@ -2306,7 +2814,7 @@ If you want to design a new filter with different specifications, use the design
     }
 
     fn eval_in_class_scope(&mut self, e: &Expr) -> R<Value> {
-        self.frames.push(Frame { vars: HashMap::new(), globals: HashSet::new(), func: None, file: 0, line: 0 });
+        self.frames.push(Frame::new(HashMap::new(), None, 0, None));
         let r = self.eval(e);
         self.frames.pop();
         r
@@ -2325,14 +2833,14 @@ If you want to design a new filter with different specifications, use the design
             "diag", "trace", "det", "inv", "rank", "eig", "svd", "chol", "lu", "qr", "sort", "unique", "diff", "std", "var", "median", "dot", "kron", "transpose", "numnz",
             "spones", "tril", "triu", "isfinite", "isnan", "floor", "round", "sqrt", "exp", "log",
         ];
-        if !LEND.contains(&name) || self.functions.contains_key(name) || !crate::builtins::exists(name) {
+        if !LEND.contains(&name) || self.user_function_defined(name) || !crate::builtins::exists(name) {
             return Ok(None);
         }
         let mut lent: Vec<(usize, &str, bool)> = Vec::new();
         for (k, a) in args.iter().enumerate() {
             match a {
                 Expr::CellIndex(..) | Expr::Field(..) | Expr::Colon => return Ok(None),
-                Expr::Ident(n) if !self.frame().globals.contains(n.as_str()) => {
+                Expr::Ident(n) if !self.frame().globals.contains_key(n.as_str()) => {
                     if matches!(self.frame().vars.get(n.as_str()), Some(Value::Num(m)) if m.numel() >= 4096) {
                         if lent.iter().any(|(_, o, _)| o == n) {
                             return Ok(None);
@@ -2343,7 +2851,7 @@ If you want to design a new filter with different specifications, use the design
                 // `var(:)` is lent too, with its shape flattened for the call.
                 Expr::Index(base, idx) if idx.len() == 1 && matches!(idx[0], Expr::Colon) => {
                     if let Expr::Ident(n) = base.as_ref() {
-                        if !self.frame().globals.contains(n.as_str()) && matches!(self.frame().vars.get(n.as_str()), Some(Value::Num(m)) if m.numel() >= 4096 && !m.sparse) {
+                        if !self.frame().globals.contains_key(n.as_str()) && matches!(self.frame().vars.get(n.as_str()), Some(Value::Num(m)) if m.numel() >= 4096 && !m.sparse) {
                             if lent.iter().any(|(_, o, _)| o == n) {
                                 return Ok(None);
                             }
@@ -2510,12 +3018,19 @@ If you want to design a new filter with different specifications, use the design
             let items = self.eval_list(row)?;
             if items.iter().any(crate::containers::is_categorical) {
                 row_vals.push(crate::containers::concat(items, 2)?);
+            } else if let Some((f, class)) = self.operator_method(&items, "horzcat").filter(|_| items.len() > 1) {
+                row_vals.push(first(self.call_method(&f, &class, items, 1)?, "horzcat")?);
             } else {
                 row_vals.push(indexing::hconcat(items)?);
             }
         }
         if row_vals.iter().any(crate::containers::is_categorical) {
             return crate::containers::concat(row_vals, 1);
+        }
+        if row_vals.len() > 1 {
+            if let Some((f, class)) = self.operator_method(&row_vals, "vertcat") {
+                return first(self.call_method(&f, &class, row_vals, 1)?, "vertcat");
+            }
         }
         indexing::vconcat(row_vals)
     }
@@ -2538,17 +3053,26 @@ If you want to design a new filter with different specifications, use the design
 
     /// The file whose code is running, for resolving local functions.
     fn cur_file(&self) -> usize {
-        self.frames.last().map_or(0, |f| f.file)
+        match self.running_scripts.last() {
+            Some(&(depth, id)) if depth == self.frames.len() => id,
+            _ => self.frames.last().map_or(0, |f| f.file),
+        }
     }
 
     pub fn call_function(&mut self, name: &str, args: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
+        if let Some((f, scope)) = self.frame().scope.as_ref().and_then(|s| s.find(name)) {
+            return self.call_user_with(&f, args, nargout, None, Some(scope));
+        }
         let file = self.cur_file();
         if file != 0 {
             if let Some(f) = self.file_locals.get(&file).and_then(|m| m.get(name)).cloned() {
                 return self.call_user(&f, args, nargout);
             }
+            if let Some(f) = self.private_function(file, name) {
+                return self.call_user(&f, args, nargout);
+            }
         }
-        if let Some(f) = self.functions.get(name).cloned() {
+        if let Some(f) = self.functions.get(name).filter(|_| file == 0).cloned() {
             return self.call_user(&f, args, nargout);
         }
         // Methods of an object argument take precedence over other functions.
@@ -2560,25 +3084,31 @@ If you want to design a new filter with different specifications, use the design
                 }
             }
         }
-        if !crate::builtins::exists(name) {
+        if !crate::builtins::exists(name) || self.overrides_builtin(name) {
             if let Some(c) = self.find_class(name) {
                 return Ok(vec![self.construct(&c, args)?]);
             }
             if let Some(f) = self.find_path_function(name) {
                 return self.call_user(&f, args, nargout);
             }
-            if let Some(p) = self.path_scripts.get(name).cloned() {
+            if let Some((id, p)) = self.path_scripts.get(name).cloned() {
                 if !args.is_empty() {
-                    return rt(format!("Attempt to execute SCRIPT {name} as a function."));
+                    let path = self.file_paths.get(&id).map(|p| p.display().to_string()).unwrap_or_default();
+                    return rt_id("MATLAB:scriptNotAFunction", format!("Execution of script {name} as a function is not supported:\n{path}"));
                 }
-                self.define_functions(&p);
-                match self.exec_block(&p.body)? {
-                    _ => return Ok(Vec::new()),
-                }
+                return self.in_script(id, |it| it.exec_block(&p.body)).map(|_| Vec::new());
             }
+        }
+        // A function of the main script, called by its name in the code of another file.
+        if let Some(f) = self.functions.get(name).filter(|_| !crate::builtins::exists(name)).cloned() {
+            return self.call_user(&f, args, nargout);
         }
         if let Some(r) = crate::builtins::call(self, name, args, nargout)? {
             return Ok(r);
+        }
+        // A file with that name that does not parse.
+        if let Some(e) = self.syntax_errors.get(name) {
+            return rt(e.as_str());
         }
         rt(format!("Unrecognized function or variable '{name}'."))
     }
@@ -2586,7 +3116,9 @@ If you want to design a new filter with different specifications, use the design
     pub fn call_value(&mut self, f: &FuncValue, args: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
         match f {
             FuncValue::Named(n) => self.call_function(n, args, nargout),
-            FuncValue::Anon { f, captured } => {
+            FuncValue::Bound { f, scope: None } => self.call_user(f, args, nargout),
+            FuncValue::Bound { f, scope } => self.call_user_with(f, args, nargout, None, scope.clone()),
+            FuncValue::Anon { f, captured, file, scope } => {
                 let has_varargin = f.params.last().is_some_and(|p| p == "varargin");
                 let fixed = f.params.len() - usize::from(has_varargin);
                 if args.len() > fixed && !has_varargin {
@@ -2602,8 +3134,7 @@ If you want to design a new filter with different specifications, use the design
                 if has_varargin {
                     vars.insert("varargin".into(), Value::Cell(CellArray::row(rest)));
                 }
-                let file = self.cur_file();
-                self.frames.push(Frame { vars, globals: HashSet::new(), func: None, file, line: 0 });
+                self.frames.push(Frame::new(vars, None, *file, scope.clone()));
                 let r = self.eval_multi(&f.body, nargout);
                 self.frames.pop();
                 self.depth -= 1;
@@ -2723,7 +3254,7 @@ If you want to design a new filter with different specifications, use the design
         }
         let out_name = ctor.outputs.first().cloned().unwrap_or_else(|| "obj".into());
         self.class_stack.push(c.clone());
-        let r = self.call_user_with(&ctor, args, 1, Some((out_name, obj)));
+        let r = self.call_user_with(&ctor, args, 1, Some((out_name, obj)), None);
         self.class_stack.pop();
         let mut out = r?;
         if out.is_empty() {
@@ -2749,16 +3280,39 @@ If you want to design a new filter with different specifications, use the design
         }
     }
 
+    /// Moves the variables that nested function `f` shares with the functions around it into
+    /// its workspace. Returns where each came from (also those not set yet), to put it back.
+    fn borrow_outer<'a>(&mut self, f: &'a Function, outer: &Rc<Scope>, vars: &mut HashMap<String, Value>) -> Vec<(&'a String, Lender)> {
+        let mut out = Vec::with_capacity(f.outer_vars.len());
+        for (n, levels) in &f.outer_vars {
+            let Some(owner) = outer.out(levels - 1) else { continue };
+            let from = match self.frames.iter().rposition(|fr| fr.holds(n, owner)) {
+                Some(k) => Lender::Frame(k),
+                None => Lender::Scope(owner.clone()),
+            };
+            let v = match &from {
+                Lender::Frame(k) => self.frames[*k].vars.remove(n),
+                Lender::Scope(s) => s.vars.borrow_mut().remove(n),
+            };
+            if let Some(v) = v {
+                vars.insert(n.clone(), v);
+            }
+            out.push((n, from));
+        }
+        out
+    }
+
     fn call_user(&mut self, f: &Rc<Function>, args: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
         if nargout <= 1 && f.args.is_empty() {
             if let Some(r) = self.try_jit_call(f, &args)? {
                 return Ok(vec![r]);
             }
         }
-        self.call_user_with(f, args, nargout, None)
+        self.call_user_with(f, args, nargout, None, None)
     }
 
-    fn call_user_with(&mut self, f: &Rc<Function>, args: Vec<Value>, nargout: usize, preset: Option<(String, Value)>) -> R<Vec<Value>> {
+    /// `outer` is the scope of the call a nested function runs in.
+    fn call_user_with(&mut self, f: &Rc<Function>, args: Vec<Value>, nargout: usize, preset: Option<(String, Value)>, outer: Option<Rc<Scope>>) -> R<Vec<Value>> {
         let mut args = args;
         // With an arguments block, the name-value structure's parameter takes the trailing
         // Name,Value pairs, which are bound after the positional arguments.
@@ -2802,14 +3356,23 @@ If you want to design a new filter with different specifications, use the design
         let nargin = nargin + nv_args.len();
         vars.insert("nargin".into(), Value::num(nargin as f64));
         vars.insert("nargout".into(), Value::num(nargout as f64));
-        self.frames.push(Frame { vars, globals: HashSet::new(), func: Some(f.name.clone()), file: f.file, line: 0 });
+        let scope = f.shares_variables().then(|| Scope::new(f.clone(), outer.clone()));
+        let borrowed = outer.map(|o| self.borrow_outer(f, &o, &mut vars)).unwrap_or_default();
+        self.frames.push(Frame::new(vars, Some(f.name.clone()), f.file, scope));
         let r = if f.args.is_empty() { Ok(()) } else { self.check_arguments(f, nv_param.as_deref(), nargin - nv_args.len(), nv_args) };
         let r = match r {
             Ok(()) => self.exec_block(&f.body),
             Err(e) => Err(e),
         };
-        let frame = self.frames.pop().unwrap();
+        let mut frame = self.frames.pop().unwrap();
         self.depth -= 1;
+        for (n, from) in borrowed {
+            let Some(v) = frame.vars.remove(n) else { continue };
+            match from {
+                Lender::Frame(k) => self.frames[k].vars.insert(n.clone(), v),
+                Lender::Scope(s) => s.vars.borrow_mut().insert(n.clone(), v),
+            };
+        }
         if let Err(e) = r {
             for v in frame.vars.values() {
                 crate::builtins_validate::run_cleanup(self, v);
@@ -2839,12 +3402,23 @@ If you want to design a new filter with different specifications, use the design
             }
         }
         out.truncate(want);
+        // A handle to one of its nested functions keeps the variables they share.
+        if let Some(s) = frame.scope.filter(|s| !f.nested.is_empty() && Rc::strong_count(s) > 1) {
+            let kept = crate::scope::lent_names(f).into_iter().filter_map(|n| frame.vars.remove_entry(n)).collect::<Vec<_>>();
+            s.vars.borrow_mut().extend(kept);
+        }
         // onCleanup objects that were not returned run their task as the workspace ends.
         for v in frame.vars.values() {
             crate::builtins_validate::run_cleanup(self, v);
         }
         Ok(out)
     }
+}
+
+/// Where a variable that a nested function shares was taken from.
+enum Lender {
+    Frame(usize),
+    Scope(Rc<Scope>),
 }
 
 /// Applies common assignment forms directly to the stored value: `x(i) = v` on numeric
@@ -2866,6 +3440,53 @@ fn subscript_lists(idx: &[IndexArg], dims: &[usize]) -> Vec<Vec<usize>> {
             IndexArg::List { ix, .. } => ix.clone(),
         })
         .collect()
+}
+
+/// The structure array of subscripts an indexing method receives (as `substruct` makes).
+fn subs_struct(subs: Vec<(&str, Value)>) -> Value {
+    let n = subs.len();
+    Value::Struct(StructArray { dims: vec![1, n], fields: vec!["type".into(), "subs".into()], elems: subs.into_iter().map(|(t, v)| vec![Value::chars(t), v]).collect() })
+}
+
+/// A subscript already converted to positions, as the value it came from.
+fn index_value(ix: &IndexArg) -> Value {
+    match ix {
+        IndexArg::All => Value::chars(":"),
+        IndexArg::List { ix, .. } => Value::Num(Matrix::row(ix.iter().map(|&i| (i + 1) as f64).collect())),
+    }
+}
+
+/// A subscript already converted to positions, as an expression.
+fn index_expr(ix: &IndexArg) -> Expr {
+    match ix {
+        IndexArg::All => Expr::Colon,
+        IndexArg::List { ix, .. } => Expr::Matrix(vec![ix.iter().map(|&i| Expr::Num((i + 1) as f64)).collect()]),
+    }
+}
+
+/// The subscript expression `link` applied to `base` instead of its own.
+fn rebased(link: &Expr, base: Expr) -> Expr {
+    let base = Box::new(base);
+    match link {
+        Expr::Index(_, a) => Expr::Index(base, a.clone()),
+        Expr::CellIndex(_, a) => Expr::CellIndex(base, a.clone()),
+        Expr::Field(_, f) => Expr::Field(base, f.clone()),
+        Expr::DynField(_, f) => Expr::DynField(base, f.clone()),
+        _ => unreachable!("only subscripts are collected"),
+    }
+}
+
+/// Whether a subscript uses `end` (of the value it indexes, or of one inside it).
+fn uses_end(e: &Expr) -> bool {
+    match e {
+        Expr::End => true,
+        Expr::Unary(_, x) | Expr::Field(x, _) => uses_end(x),
+        Expr::Binary(_, a, b) | Expr::DynField(a, b) => uses_end(a) || uses_end(b),
+        Expr::Range(a, s, b) => uses_end(a) || s.as_deref().is_some_and(uses_end) || uses_end(b),
+        Expr::Index(b, args) | Expr::CellIndex(b, args) => uses_end(b) || args.iter().any(uses_end),
+        Expr::Matrix(rows) | Expr::Cell(rows) => rows.iter().flatten().any(uses_end),
+        _ => false,
+    }
 }
 
 /// `resolved` with the subscripts at `at` replaced by the single element `subs`.
@@ -2930,17 +3551,20 @@ impl Interpreter {
             if let Some(f) = self.file_locals.get(&file).and_then(|m| m.get(name)) {
                 return Some(Callee::User(f.clone()));
             }
+            if let Some(f) = self.private_function(file, name) {
+                return Some(Callee::User(f));
+            }
         }
-        if let Some(f) = self.functions.get(name) {
+        if let Some(f) = self.functions.get(name).filter(|_| file == 0) {
             return Some(Callee::User(f.clone()));
         }
-        if crate::builtins::exists(name) {
+        if crate::builtins::exists(name) && !self.overrides_builtin(name) {
             return if INTRINSICS.contains(&name) { Some(Callee::Builtin) } else { None };
         }
         if self.find_class(name).is_some() {
             return None;
         }
-        self.find_path_function(name).map(Callee::User)
+        self.find_path_function(name).or_else(|| self.functions.get(name).cloned()).map(Callee::User)
     }
 
     /// Environment for compiling code that references `names`: variable types (when
@@ -2969,7 +3593,7 @@ impl Interpreter {
             if !seen.insert((n.clone(), nfile)) {
                 continue;
             }
-            if let Some(c) = self.jit_callee(&n, nfile) {
+            if let Some(c) = self.jit_callee(&n, nfile).filter(|c| !matches!(c, Callee::User(f) if f.shares_variables())) {
                 if let Callee::User(f) = &c {
                     sig.push_str(&format!("{n}@{:p};", Rc::as_ptr(f)));
                     let mut inner = Vec::new();
@@ -3123,7 +3747,7 @@ impl Interpreter {
 
     fn try_jit_call(&mut self, f: &Rc<Function>, args: &[Value]) -> R<Option<Value>> {
         use crate::jit::{self as j, Ctx, Runtime, VarType};
-        if !self.jit_enabled || args.len() != f.params.len() || f.outputs.len() != 1 {
+        if !self.jit_enabled || args.len() != f.params.len() || f.outputs.len() != 1 || f.shares_variables() {
             return Ok(None);
         }
         let mut xs = Vec::with_capacity(args.len());
@@ -3185,7 +3809,8 @@ impl Interpreter {
     /// Runs a loop statement as native code when it compiles. Returns false to interpret.
     fn try_jit(&mut self, s: &Stmt) -> R<bool> {
         use crate::jit::{self as j, Ctx, Runtime, ScalarHome, Slot, Storage};
-        if !self.jit_enabled {
+        // (The compiler does not know about variables shared with nested functions.)
+        if !self.jit_enabled || self.frame().scope.is_some() {
             return Ok(false);
         }
         let key = s as *const Stmt as usize;

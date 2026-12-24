@@ -49,7 +49,8 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
         "localfunctions" => {
             let names = it.local_function_names();
             let n = names.len();
-            one(Value::Cell(CellArray::from_dims(vec![n, if n == 0 { 0 } else { 1 }], names.into_iter().map(|s| Value::Func(FuncValue::Named(s))).collect())))
+            let names: Vec<Value> = names.iter().map(|s| Value::Func(it.function_handle(s))).collect();
+            one(Value::Cell(CellArray::from_dims(vec![n, if n == 0 { 0 } else { 1 }], names)))
         }
         "superiorto" | "inferiorto" => {
             if !it.in_method() {

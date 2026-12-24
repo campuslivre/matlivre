@@ -352,6 +352,36 @@ fn textscan(text: &str, fmt: &str, repeat: Option<usize>, a: &[Value], start: us
     Ok((out, header_bytes + consumed))
 }
 
+/// What `importdata` returns for the header lines and the lines after them: the numbers, or a
+/// structure when there is text above them or on their left (dates, say). `textdata` then has a
+/// row for each header line and, with text on the left, one for each line of numbers.
+fn import_grid(headers: &[Vec<String>], body: &[Vec<String>]) -> Value {
+    let is_text = |f: &String| !f.trim().is_empty() && matrix_of(&[vec![f.clone()]]).data.first().is_none_or(|x| x.is_nan()) && !f.trim().eq_ignore_ascii_case("nan");
+    let width = body.iter().map(Vec::len).max().unwrap_or(0);
+    let labels = (0..width).take_while(|&j| body.iter().all(|r| r.get(j).is_some_and(is_text))).count();
+    let numbers: Vec<Vec<String>> = body.iter().map(|r| r[labels.min(r.len())..].to_vec()).collect();
+    let data = Value::Num(matrix_of(&numbers));
+    if headers.is_empty() && labels == 0 {
+        return data;
+    }
+    // A header line with a field for each column is split, any other is kept whole.
+    let mut lines: Vec<Vec<String>> = headers.iter().map(|r| if r.len() == width { r.clone() } else { vec![r.join(",")] }).collect();
+    if labels > 0 {
+        lines.extend(body.iter().map(|r| r[..labels].to_vec()));
+    }
+    let (h, w) = (lines.len(), lines.iter().map(Vec::len).max().unwrap_or(0));
+    let text = (0..w).flat_map(|j| lines.iter().map(move |r| Value::chars(r.get(j).map_or("", |f| f.trim())))).collect();
+    let mut s = StructArray::scalar();
+    s.set("data", data);
+    s.set("textdata", Value::Cell(CellArray::new(h, w, text)));
+    if labels == 0 {
+        s.set("colheaders", Value::Cell(CellArray::row(headers[headers.len() - 1].iter().map(|f| Value::chars(f)).collect())));
+    } else if headers.is_empty() && labels == 1 {
+        s.set("rowheaders", Value::Cell(CellArray::col(lines.iter().map(|r| Value::chars(r[0].trim())).collect())));
+    }
+    Value::Struct(s)
+}
+
 pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Ret {
     if !NAMES.contains(&name) {
         return Ok(None);
@@ -482,16 +512,7 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
         "importdata" => {
             let path = arg(a, 0, name)?.text()?;
             let g = grid(&read_file(&path)?, a, 1)?;
-            let data = matrix_of(&g.rows[g.headers..]);
-            if g.headers == 0 {
-                return one(Value::Num(data));
-            }
-            let mut s = StructArray::scalar();
-            s.set("data", Value::Num(data));
-            let header_lines: Vec<Value> = g.rows[..g.headers].iter().map(|r| Value::chars(&r.join(","))).collect();
-            s.set("textdata", Value::Cell(CellArray::col(header_lines)));
-            s.set("colheaders", Value::Cell(CellArray::row(g.rows[g.headers - 1].iter().map(|f| Value::chars(f)).collect())));
-            one(Value::Struct(s))
+            one(import_grid(&g.rows[..g.headers], &g.rows[g.headers..]))
         }
         "textscan" => {
             let src = arg(a, 0, name)?;
