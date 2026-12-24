@@ -2055,11 +2055,14 @@ mod tests {
                 "xticks([0 5 10]); xticklabels({{'zero','five','ten'}}); ytickformat('usd'); xtickangle(30);\n",
                 "title('Formatted'); legend show\n",
                 "saveas(gcf, '{png}'); print(gcf, '{svg}', '-dsvg'); exportgraphics(gca, '{jpg}', 'Resolution', 72);\n",
+                "print(gcf, '-depsc2', '{eps}'); exportgraphics(gca, '{pdf}');\n",
                 "figure; semilogy(1:4, [1 10 100 1000], 'o-'); grid on; saveas(gcf, '{log}'); barh([3 1 2]);\n",
             ),
             png = p("fmt.png"),
             svg = p("fmt.svg"),
             jpg = p("fmt.jpg"),
+            eps = p("fmt.eps"),
+            pdf = p("fmt.pdf"),
             log = p("log.png"),
         );
         it.run_source(&src).unwrap();
@@ -2068,6 +2071,9 @@ mod tests {
         let svg = std::fs::read_to_string(dir.join("fmt.svg")).unwrap();
         assert!(svg.contains(">five</text>") && svg.contains(">peak</text>") && svg.contains("$20.00"), "{svg}");
         assert!(std::fs::read(dir.join("fmt.jpg")).unwrap().starts_with(&[0xFF, 0xD8]));
+        // The default figure, 560 by 420 pixels of 1/96 inch, is 420 by 315 points.
+        assert!(std::fs::read_to_string(dir.join("fmt.eps")).unwrap().contains("%%BoundingBox: 0 0 420 315\n"));
+        assert!(std::fs::read(dir.join("fmt.pdf")).unwrap().starts_with(b"%PDF-1.4"));
         if std::env::var_os("LIVRE_PLOT_PREVIEW").is_some() {
             let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
             std::fs::copy(dir.join("fmt.png"), target.join("plot-fmt.png")).unwrap();

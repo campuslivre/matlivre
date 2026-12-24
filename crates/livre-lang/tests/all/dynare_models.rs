@@ -3,7 +3,7 @@
 //! same runs in Octave 8.4 and in MATLAB R2021b (Dynare 7.2). The expected values were checked in
 //! that MATLAB, but for its blank lines between numbers and the files that `print` writes.
 
-use livre_lang::{Interpreter, OutputKind};
+use livre_lang::{ExportFormat, Interpreter, OutputKind};
 use std::path::PathBuf;
 
 /// A fresh folder with `files` (relative paths; `{DIR}` in their text becomes the folder).
@@ -474,4 +474,36 @@ fn save_and_load_nested_objects_handles_and_sparse_matrices() {
         T = sparse([1 0 0; 0 0 2]); L = T > 1; save(f, 'T', 'L'); z = load(f); delete(f);\n\
         disp(issparse(z.T) && isequal(z.T, T)), disp(issparse(z.L) && islogical(z.L) && isequal(z.L, L))";
     assert_eq!(run("savenested", &files, src), "     3\n     4\n     2\n    10\nsin\n   1\n   1\n   1\n");
+}
+
+#[test]
+fn figures_print_as_eps_and_pdf() {
+    // stoch_simul prints every graph with -depsc2; graph_format=pdf uses -dpdf.
+    let dir = folder("print", &[]);
+    let mut it = Interpreter::new();
+    it.set_figure_exporter(|_, format, scale| {
+        assert_eq!(format, ExportFormat::Png);
+        let img = image::RgbImage::from_pixel((56.0 * scale) as u32, (42.0 * scale) as u32, image::Rgb([200, 30, 30]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        Ok(out.into_inner())
+    });
+    let src = "h = figure; plot(1:3); print(h, '-depsc2', '{DIR}/a.eps'); print(h, '-dpdf', '{DIR}/b'); saveas(h, '{DIR}/c.pdf')";
+    it.run_source(&src.replace("{DIR}", &dir.display().to_string())).unwrap();
+    let eps = String::from_utf8(std::fs::read(dir.join("a.eps")).unwrap()).unwrap();
+    assert!(eps.starts_with("%!PS-Adobe-3.0 EPSF-3.0\n") && eps.contains("%%BoundingBox: 0 0 42 31\n"), "{}", &eps[..200]);
+    for name in ["b.pdf", "c.pdf"] {
+        let pdf = std::fs::read(dir.join(name)).unwrap();
+        assert!(pdf.starts_with(b"%PDF-1.4") && pdf.ends_with(b"%%EOF\n"));
+        // startxref points at the cross-reference table, and each entry at its object.
+        let text: String = pdf.iter().map(|&b| b as char).collect();
+        let at: usize = text.rsplit("startxref\n").next().unwrap().lines().next().unwrap().parse().unwrap();
+        assert!(pdf[at..].starts_with(b"xref\n0 6\n"));
+        let table = String::from_utf8(pdf[at..].to_vec()).unwrap();
+        for (k, line) in table.lines().skip(3).take(5).enumerate() {
+            let offset: usize = line[..10].parse().unwrap();
+            assert!(pdf[offset..].starts_with(format!("{} 0 obj", k + 1).as_bytes()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
