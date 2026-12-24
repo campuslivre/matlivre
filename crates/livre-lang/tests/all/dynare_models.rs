@@ -76,6 +76,19 @@ fn ordqz_solves_a_new_keynesian_model() {
     assert_eq!(run("nkmodel", &[], src), "1 0.5000000000 1 1\n   1\n");
 }
 
+#[test]
+fn dmperm_block_triangular_form() {
+    // A block-recursive model: {1,2} simultaneous, then 3, then {4,5}, with equations and
+    // variables shuffled.
+    let src = "B = [1 1 0 0 0; 1 1 0 0 0; 1 0 1 0 0; 0 0 1 1 1; 0 1 0 1 1];\n\
+        A = B([4 1 5 3 2], [3 5 1 4 2]);\n\
+        [p, q, r, s] = dmperm(A); C = A(p, q); ok = true;\n\
+        for k = 1:numel(r)-1, ok = ok && ~any(any(C(r(k+1):end, s(k):s(k+1)-1))); end\n\
+        disp(ok), disp(all(diag(C))), disp(sort(diff(r))), disp(isequal(r, s))\n\
+        [p, q, r, s] = dmperm([1 1 0; 0 0 1]); disp(size(p)), disp(size(q)), disp(sum(dmperm([1 1; 0 0]) > 0))";
+    assert_eq!(run("dmperm", &[], src), "   1\n   1\n     1     2     2\n   1\n     1     2\n     1     3\n     1\n");
+}
+
 // ---- functions and workspaces ------------------------------------------------------------
 
 #[test]
@@ -299,4 +312,166 @@ fn folder_commands_take_absolute_unix_paths() {
     let files = [("lib/found.m", "function found()\ndisp('found')\nend\n")];
     let src = "addpath {DIR}/lib\nfound\naddpath {DIR}/lib -end\ncd = 6; x = cd /2; disp(x)";
     assert_eq!(run("unixpath", &files, src), "found\n     3\n");
+}
+
+// ---- arrays and output -----------------------------------------------------------------------
+
+#[test]
+fn empty_operands() {
+    let src = "nk = []; for j = 1:nk, disp('runs'), end, disp(size(1:nk)), disp(size(nk:3))\n\
+        A = ones(3); A([], []) = eye(0); disp(size(A)), A(false(3)) = zeros(0); disp(size(A))\n\
+        A(2, :) = []; disp(size(A))\n\
+        c = [{}; {'a'}]; disp(size(c)), s.a = 1; t = [struct([]) s]; disp(size(t))\n\
+        disp(size(find(0))), disp(size(find([]))), disp(size(zeros([], 3))), disp([1, zeros(0, 1)])";
+    assert_eq!(
+        run("empty", &[], src),
+        "     1     0\n     1     0\n     3     3\n     3     3\n     2     3\n     1     1\n     1     1\n     0     0\n     0     0\n     0     3\n     1\n"
+    );
+}
+
+#[test]
+fn empty_arrays_of_any_size_add_nothing_to_a_concatenation() {
+    let src = "s.a = 1; e = {zeros(0, 0), zeros(0, 1), zeros(1, 0), zeros(0, 3), zeros(2, 0)};\n\
+        for k = 1:5, z = e{k}; disp([size([1 2 z]), size([z; 1 2]), size([{1, 2}; cell(size(z))]), size([repmat(s, size(z)), s])]), end\n\
+        disp([1i zeros(0, 3)]), disp(class(['a', zeros(0, 3)])), try, [struct('b', {}), s]; catch, disp('other fields'), end\n\
+        p = {zeros(0, 2), zeros(0, 3); zeros(0, 2), zeros(2, 0); zeros(0, 1), zeros(1, 0); zeros(0, 1), zeros(2, 0); zeros(2, 0), zeros(1, 0)};\n\
+        for k = 1:5, a = p{k, 1}; b = p{k, 2}; c = cell(size(a)); d = cell(size(b)); fprintf('%dx%d %dx%d %dx%d %dx%d\\n', size([a, b]), size([a; b]), size([c, d]), size([c; d])), end";
+    let rows = "     1     2     1     2     1     2     1     1\n".repeat(5);
+    let expected = format!("{rows}   0.0000 + 1.0000i\nchar\nother fields\n0x5 0x3 0x5 0x3\n0x0 0x0 0x0 0x0\n0x0 0x0 0x0 0x0\n2x0 2x0 2x0 2x0\n2x0 3x0 2x0 3x0\n");
+    assert_eq!(run("emptycat", &[], src), expected);
+}
+
+#[test]
+fn an_empty_size_is_an_error() {
+    // zeros([]) is not 0-by-0, but zeros([], 3) is 0-by-3.
+    let src = "f = {@() zeros([]), @() cell([]), @() rand([]), @() zeros([3; 4]), @() repmat(1, [], 3)};\n\
+        for k = 1:5, try, f{k}(), catch e, disp(e.identifier), end, end\n\
+        disp([size(zeros([], 3)), size(ones(3, [])), size(zeros([], [])), size(zeros([], 3, 2))])\n\
+        disp(mat2str(zeros(1, 0))), disp(mat2str(false(0, 3)))";
+    let id = "MATLAB:NonIntegerInput\n".repeat(4);
+    let expected = format!("{id}MATLAB:repmat:invalidReplications\n     0     3     3     0     0     0     0     3     2\nzeros(1,0)\nzeros(0,3)\n");
+    assert_eq!(run("emptysize", &[], src), expected);
+}
+
+#[test]
+fn star_field_widths() {
+    let src = "fprintf('%*d|%-*s|%.*f|%*.*f\\n', 5, 42, 6, 'ab', 2, pi, 8, 3, pi)";
+    assert_eq!(run("star", &[], src), "   42|ab    |3.14|   3.142\n");
+}
+
+#[test]
+fn legacy_set_functions() {
+    // Dynare's dates class sorts and compares periods with 'legacy': the indices are those of
+    // the last occurrences, and only two columns give a column.
+    let src = "r = [3 1 1 2 3]; [u, i, j] = unique(r, 'legacy'); disp(u), disp(i), disp(j)\n\
+        [~, i] = unique(r', 'legacy'); disp(size(i))\n\
+        [c, i] = setdiff(r', [3 1], 'legacy'); disp([c i]), disp(size(setdiff(r', [1; 9], 'legacy'))), disp(size(setdiff(r', 1, 'legacy')))\n\
+        [c, i, j] = intersect(r, [3 5 3 1], 'legacy'); disp([c; i; j])\n\
+        [c, i, j] = union(r, [3 5 3 1], 'legacy'); disp(c), disp(i), disp(j)\n\
+        [~, k] = ismember([3 9], [3 1 3], 'legacy'); disp(k)";
+    let expected = "     1     2     3\n     3     4     5\n     3     1     1     2     3\n     3     1\n     2     4\n     2     1\n     2     1\n\
+        \u{20}    1     3\n     3     5\n     4     3\n     1     2     3     5\n     4\n     4     3     2\n     3     0\n";
+    assert_eq!(run("legacy", &[], src), expected);
+}
+
+#[test]
+fn legacy_set_functions_of_empty_arrays() {
+    // The sizes of c and ia: for (e, x) and (x, e), with x a scalar, a row and a column.
+    let src = "sz = @(v) sprintf('%dx%d', size(v)); E = {[], zeros(0, 1), zeros(1, 0), {}, cell(1, 0)};\n\
+        for k = 1:5\n\
+          e = E{k}; x = {1, [1 2], [1; 2]}; if iscell(e), x = {{'a'}, {'a', 'b'}, {'a'; 'b'}}; end\n\
+          [u, i] = unique(e, 'legacy'); fprintf('unique %s/%s\\n', sz(u), sz(i));\n\
+          for g = {@setdiff, @intersect, @union, @setxor}\n\
+            for m = 1:3\n\
+              [c, i] = g{1}(e, x{m}, 'legacy'); [d, j] = g{1}(x{m}, e, 'legacy'); fprintf('%s/%s %s/%s ', sz(c), sz(i), sz(d), sz(j));\n\
+            end, fprintf('\\n');\n\
+          end\n\
+        end\n\
+        for g = {@setdiff, @intersect, @union, @setxor}, [c, i] = g{1}([], [], 'legacy'); [d, j] = g{1}([], zeros(1, 0), 'legacy'); fprintf('%s/%s %s/%s ', sz(c), sz(i), sz(d), sz(j)); end\n\
+        fprintf('\\n%s %s\\n', sz(setdiff(1, [1 2], 'legacy')), sz(union([1; 2], [3 4], 'legacy')));\n\
+        t = {'setdiff', {'a'}, {'a'}; 'intersect', {'a'}, {'b'}; 'union', {'a'}, {'b'}; 'setxor', {'a'}, {'b'}; 'setdiff', {'a', 'b'}, {'b', 'a'}; 'setdiff', {'a', 'b'}, {'a'; 'b'}};\n\
+        for k = 1:6, [c, i] = feval(t{k, :}, 'legacy'); fprintf('%s/%s ', sz(c), sz(i)); end, fprintf('\\n');\n\
+        try, union(ones(2), 1, 'legacy'), catch e, disp(e.message), end";
+    let numbers = "0x0/0x0 1x1/1x1 1x0/1x0 1x2/1x2 0x1/0x1 2x1/2x1 \n1x0/1x0 1x0/1x0 1x0/1x0 1x0/1x0 0x1/0x1 0x1/0x1 \n\
+        1x1/1x0 1x1/1x1 1x2/1x0 1x2/1x2 2x1/0x1 2x1/2x1 \n1x1/1x0 1x1/1x1 1x2/1x0 1x2/1x2 2x1/0x1 2x1/2x1 \n";
+    let vector = numbers.replacen("0x0/0x0", "1x0/1x0", 1);
+    let cells = "0x0/0x0 1x1/1x1 0x0/0x0 1x2/1x2 0x0/0x0 2x1/2x1 \n0x0/0x0 0x0/0x0 0x0/0x0 0x0/0x0 0x0/0x0 0x0/0x0 \n\
+        1x1/0x0 1x1/1x1 1x2/1x0 1x2/1x2 2x1/0x1 2x1/2x1 \n1x1/0x0 1x1/1x1 1x2/0x0 1x2/1x2 2x1/0x0 2x1/2x1 \n";
+    let row_cell = cells.replacen("0x0/0x0 1x", "1x0/1x0 1x", 2).replacen("0x0/0x0 2x", "1x0/1x0 2x", 1);
+    let expected = format!(
+        "unique 0x0/0x0\n{numbers}unique 0x1/0x1\n{vector}unique 0x1/0x1\n{vector}unique 0x0/0x0\n{cells}unique 0x1/0x1\n{row_cell}\
+         0x0/0x0 1x0/1x0 1x0/1x0 1x0/1x0 0x0/0x0 1x0/0x0 0x0/0x0 1x0/1x0 \n0x0 1x4\n\
+         0x0/0x1 0x0/0x0 1x2/1x1 2x1/1x1 1x0/1x0 0x1/0x1 \nA and B must be vectors or 'rows' must be specified.\n"
+    );
+    assert_eq!(run("legacyempty", &[], src), expected);
+}
+
+#[test]
+fn unique_text_with_indices_and_order() {
+    let src = "c = {'b', 'a', 'b', 'c'}; [u, i, j] = unique(c); disp(size(u)), disp([i j(1:3)]), disp(j(4))\n\
+        u = unique(c, 'stable'); disp([u{:}]), disp(size(unique(c')))";
+    assert_eq!(run("uniquetext", &[], src), "     1     3\n     2     2\n     1     1\n     4     2\n     3\nbac\n     3     1\n");
+}
+
+#[test]
+fn cellfun_joins_structures_and_complex_numbers() {
+    // dates('2000Q1', '2000Q2') collects its periods this way.
+    let src = "s = cellfun(@(x) struct('v', x), {1; 2}); disp(size(s)), disp([s.v])\n\
+        z = cellfun(@(x) complex(x, x - 1), {1, 2}); disp(isequal(z, [1, 2+1i])), disp(isreal(z))\n\
+        d = cellfun(@(x) datetime(2000, 1, x), {1; 2}); disp(class(d)), disp(size(d)), disp(day(d(2)))\n\
+        c = arrayfun(@(x) categorical(x), [3 4]); disp(class(c)), disp(size(c))\n\
+        set(0, 'DefaultFigureVisible', 'off'); h = arrayfun(@(x) line(x, x), 1:3); disp(size(h))";
+    assert_eq!(run("cellfunstruct", &[], src), "     2     1\n     1     2\n   1\n   0\ndatetime\n     2     1\n     2\ncategorical\n     1     2\n     1     3\n");
+}
+
+#[test]
+fn cellfun_says_why_results_do_not_join() {
+    let src = "f = {{@(x) x, {1, [1 2]}}, {@(x) x, {1, 'a'}}, {@(x) @sin, {1}}, {@(x) sparse(x), {1}}, {@(x) table(x), {1}}, {@(x) x, {struct('v', 1), struct('w', 1)}}, {@(x) x, {struct('v', 1), struct('v', 1, 'w', 1)}}};\n\
+        for k = 1:7, try, cellfun(f{k}{:}); catch e, disp(e.identifier), disp(e.message), end, end";
+    let expected = "MATLAB:cellfun:NotAScalarOutput\nNon-scalar in Uniform output, at index 2, output 1.\nSet 'UniformOutput' to false.\n\
+        MATLAB:cellfun:MismatchInOutputTypes\nMismatch in type of outputs, at index 2, output 1 (double versus char).\nSet 'UniformOutput' to false.\n\
+        MATLAB:cellfun:UnimplementedOutputArrayType\nfunction_handle output type is not supported. Set 'UniformOutput' to false.\n\
+        MATLAB:cellfun:SparseNotSupported\nSparse Arrays are not supported. See SPFUN.\n\
+        MATLAB:cellfun:SubsasgnProblem\nUnable to assign into Uniform output array 1 at index 1. Set 'UniformOutput' to false.\n\
+        MATLAB:cellfun:structFieldNameMismatch\nAt index 2, output 1, the name of struct field 'w' does not match previous name 'v'. Set 'UniformOutput' to false.\n\
+        MATLAB:cellfun:structFieldNumberMismatch\nAt index 2, output 1, the number of struct fields does not match previous number of fields. Set 'UniformOutput' to false.\n";
+    assert_eq!(run("cellfunerrors", &[], src), expected);
+}
+
+#[test]
+fn data_files_with_dates_in_the_first_column() {
+    let files = [("a.csv", ",gdp,pi\n1990Q1,1,NaN\n1990Q2,3,4\n"), ("b.csv", "gdp,pi\n1,2\n3,4\n"), ("c.csv", "1990Q1,5\n1990Q2,6\n")];
+    let src = "a = importdata('{DIR}/a.csv', ','); disp(a.data), disp(size(a.textdata)), disp([a.textdata{1, 2:3}]), disp(a.textdata{3, 1})\n\
+        b = importdata('{DIR}/b.csv', ','); disp(b.data), disp(size(b.textdata)), disp(b.colheaders{2})\n\
+        c = importdata('{DIR}/c.csv', ','); disp(c.data), disp(c.textdata{2})\n\
+        f = '{DIR}/x.xlsx'; writecell({'gdp', 'pi'; 1, 2; 3, 4}, f); [n, t] = xlsread(f, '', ''); disp(n), disp(size(t))";
+    let expected = "     1   NaN\n     3     4\n     3     3\ngdppi\n1990Q2\n     1     2\n     3     4\n     1     2\npi\n\
+        \u{20}    5\n     6\n1990Q2\n     1     2\n     3     4\n     1     2\n";
+    assert_eq!(run("datafiles", &files, src), expected);
+}
+
+#[test]
+fn random_stream_state() {
+    // Dynare stores the generator's state with every block of Metropolis-Hastings draws.
+    let src = "s = RandStream.getGlobalStream(); st = s.State; disp(class(st)), disp(size(st))\n\
+        a = [rand(1, 3) randn(1, 3)]; s.State = st; b = [rand(1, 3) randn(1, 3)]; disp(isequal(a, b))\n\
+        for v = {1, uint32(1), zeros(625, 1, 'uint32')}, try, s.State = v{1}; catch e, disp(e.identifier), end, end\n\
+        f = [tempname '.mat']; o.s = s; save(f, 'o'); a = rand(1, 3); z = load(f); delete(f);\n\
+        RandStream.setGlobalStream(z.o.s); disp(isequal(rand(1, 3), a))";
+    let expected = "uint32\n   625     1\n   1\nMATLAB:RandStream:set:InvalidStateClass\nMATLAB:RandStream:set:InvalidStateLen\n\
+        MATLAB:RandStream:mt19937ar:InvalidState\n   1\n";
+    assert_eq!(run("rngstate", &[], src), expected);
+}
+
+#[test]
+fn save_and_load_nested_objects_handles_and_sparse_matrices() {
+    let files = [("point.m", "classdef point\nproperties\nx\nend\nmethods\nfunction p = point(x)\np.x = x;\nend\nend\nend\n")];
+    let src = "oo.p = point(3); oo.c = {point(4), @(z) z + 1}; k = 2; oo.f = @(z) k*z; oo.g = @sin;\n\
+        S = sparse([1 90 40], [2 80 1], [5 6 7], 100, 100); f = [tempname '.mat']; save(f, 'oo', 'S');\n\
+        z = load(f); delete(f);\n\
+        disp(z.oo.p.x), disp(z.oo.c{1}.x), disp(z.oo.c{2}(1)), disp(z.oo.f(5)), disp(func2str(z.oo.g))\n\
+        disp(issparse(z.S) && isequal(z.S, S))\n\
+        T = sparse([1 0 0; 0 0 2]); L = T > 1; save(f, 'T', 'L'); z = load(f); delete(f);\n\
+        disp(issparse(z.T) && isequal(z.T, T)), disp(issparse(z.L) && islogical(z.L) && isequal(z.L, L))";
+    assert_eq!(run("savenested", &files, src), "     3\n     4\n     2\n    10\nsin\n   1\n   1\n   1\n");
 }

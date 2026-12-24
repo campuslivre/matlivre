@@ -212,6 +212,137 @@ fn max_matching(m: &Matrix) -> Vec<Option<usize>> {
     row_of_col
 }
 
+/// The Dulmage-Mendelsohn decomposition: `A(p, q)` is block upper triangular, block `k` being
+/// rows `r[k]..r[k+1]` and columns `s[k]..s[k+1]`. All 0-based.
+struct Blocks {
+    p: Vec<usize>,
+    q: Vec<usize>,
+    r: Vec<usize>,
+    s: Vec<usize>,
+    /// The coarse decomposition's column and row boundaries.
+    cc: Vec<usize>,
+    rr: Vec<usize>,
+}
+
+/// The coarse parts come from a maximum matching: what is reachable by alternating paths from
+/// the unmatched columns is underdetermined (first block), from the unmatched rows
+/// overdetermined (last block). The rest is square with a full diagonal, and its blocks are
+/// the strongly connected components of the graph "column j's row uses column k".
+fn dulmage_mendelsohn(m: &Matrix) -> Blocks {
+    let (nr, nc) = (m.rows(), m.cols());
+    let nz = |i: usize, j: usize| m.data[j * nr + i] != 0.0;
+    let row_of_col = max_matching(m);
+    let mut col_of_row = vec![None; nr];
+    for (j, r) in row_of_col.iter().enumerate() {
+        if let Some(i) = r {
+            col_of_row[*i] = Some(j);
+        }
+    }
+    // Underdetermined part: rows reached from the unmatched columns, and their columns.
+    let free_cols: Vec<usize> = (0..nc).filter(|&j| row_of_col[j].is_none()).collect();
+    let (mut under_row, mut under_rows, mut queue) = (vec![false; nr], Vec::new(), free_cols.clone());
+    while let Some(j) = queue.pop() {
+        for i in (0..nr).filter(|&i| nz(i, j)) {
+            if !std::mem::replace(&mut under_row[i], true) {
+                under_rows.push(i);
+                queue.extend(col_of_row[i]);
+            }
+        }
+    }
+    // Overdetermined part: columns reached from the unmatched rows, and their rows.
+    let free_rows: Vec<usize> = (0..nr).filter(|&i| col_of_row[i].is_none()).collect();
+    let (mut over_col, mut over_cols, mut queue) = (vec![false; nc], Vec::new(), free_rows.clone());
+    while let Some(i) = queue.pop() {
+        for j in (0..nc).filter(|&j| nz(i, j)) {
+            if !std::mem::replace(&mut over_col[j], true) {
+                over_cols.push(j);
+                queue.extend(row_of_col[j]);
+            }
+        }
+    }
+    under_rows.sort_unstable();
+    over_cols.sort_unstable();
+    let matched_col = |i: &usize| col_of_row[*i].expect("rows of the underdetermined part are matched");
+    let matched_row = |j: &usize| row_of_col[*j].expect("columns of the other parts are matched");
+    let square: Vec<usize> = (0..nc).filter(|&j| !over_col[j] && row_of_col[j].is_some_and(|i| !under_row[i])).collect();
+    let next: Vec<Vec<usize>> = square.iter().map(|j| (0..square.len()).filter(|&k| nz(matched_row(j), square[k])).collect()).collect();
+    let mut b = Blocks { p: under_rows.clone(), q: free_cols.clone(), r: vec![0], s: vec![0], cc: Vec::new(), rr: Vec::new() };
+    b.q.extend(under_rows.iter().map(matched_col));
+    if !b.q.is_empty() {
+        b.r.push(b.p.len());
+        b.s.push(b.q.len());
+    }
+    for component in strong_components(&next) {
+        for k in component {
+            b.p.push(matched_row(&square[k]));
+            b.q.push(square[k]);
+        }
+        b.r.push(b.p.len());
+        b.s.push(b.q.len());
+    }
+    if !free_rows.is_empty() {
+        b.p.extend(over_cols.iter().map(matched_row));
+        b.p.extend(&free_rows);
+        b.q.extend(&over_cols);
+        b.r.push(nr);
+        b.s.push(nc);
+    }
+    let (u, sq, o) = (under_rows.len(), square.len(), over_cols.len());
+    let bounds = |sizes: [usize; 4]| sizes.iter().fold(vec![0], |mut v, n| {
+        v.push(v[v.len() - 1] + n);
+        v
+    });
+    b.cc = bounds([free_cols.len(), u, sq, o]);
+    b.rr = bounds([u, sq, o, free_rows.len()]);
+    b
+}
+
+/// The strongly connected components of a graph, each before those it points to (Tarjan's
+/// algorithm, with an explicit stack).
+fn strong_components(next: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    const NEW: usize = usize::MAX;
+    let n = next.len();
+    let (mut index, mut low, mut on_stack) = (vec![NEW; n], vec![0; n], vec![false; n]);
+    let (mut stack, mut count, mut out) = (Vec::new(), 0, Vec::new());
+    for root in (0..n).rev() {
+        if index[root] != NEW {
+            continue;
+        }
+        let mut work = vec![(root, 0)];
+        while let Some(&(v, k)) = work.last() {
+            if k == 0 {
+                index[v] = count;
+                low[v] = count;
+                count += 1;
+                stack.push(v);
+                on_stack[v] = true;
+            }
+            if let Some(&w) = next[v].get(k) {
+                work.last_mut().expect("not empty").1 += 1;
+                if index[w] == NEW {
+                    work.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(parent, _)) = work.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+            if low[v] == index[v] {
+                let at = stack.iter().rposition(|&w| w == v).expect("v is on the stack");
+                let mut c = stack.split_off(at);
+                c.iter().for_each(|&w| on_stack[w] = false);
+                c.sort_unstable();
+                out.push(c);
+            }
+        }
+    }
+    out.reverse();
+    out
+}
+
 pub fn call(_it: &mut Interpreter, name: &str, a: &[Value], _nargout: usize) -> R<Option<Vec<Value>>> {
     match name {
         "matlivre_decomposition_type" => Ok(Some(vec![decomposition_type(a)?])),
@@ -245,7 +376,9 @@ pub fn call(_it: &mut Interpreter, name: &str, a: &[Value], _nargout: usize) -> 
         "dmperm" => {
             let m = a.first().ok_or_else(|| LangError::new("Not enough input arguments.", 0))?.to_matrix()?;
             if _nargout > 1 {
-                return rt("The block triangular form of dmperm (more than one output) is not supported in this version.");
+                let d = dulmage_mendelsohn(&m);
+                let row = |v: &[usize]| Value::Num(Matrix::row(v.iter().map(|&i| (i + 1) as f64).collect()));
+                return Ok(Some(vec![row(&d.p), row(&d.q), row(&d.r), row(&d.s), row(&d.cc), row(&d.rr)]));
             }
             Ok(Some(vec![Value::Num(Matrix::row(max_matching(&m).into_iter().map(|r| r.map_or(0.0, |r| (r + 1) as f64)).collect()))]))
         }

@@ -86,22 +86,46 @@ pub fn sort_text(v: &Value, desc: bool) -> Ret {
     Ok(Some(vec![out, Value::Num(Matrix::from_dims(d, idx.iter().map(|&i| (i + 1) as f64).collect()))]))
 }
 
-pub fn unique_text(v: &Value) -> Ret {
-    let mut items = text_list(v)?;
-    items.sort();
-    items.dedup();
-    let n = items.len();
-    one(match v {
-        Value::Str(_) => Value::Str(StrArray::col(items)),
-        _ => Value::Cell(CellArray::from_dims(vec![n, 1], items.iter().map(|s| Value::chars(s)).collect())),
-    })
+/// `[c, ia, ic] = unique(text)`: `ia` holds the first occurrences (or the last ones), and is a
+/// column except with `legacy`, when it is a row for a row.
+pub fn unique_text(v: &Value, stable: bool, last: bool, legacy: bool) -> Ret {
+    let items = text_list(v)?;
+    let mut sorted: Vec<usize> = (0..items.len()).collect();
+    sorted.sort_by(|&i, &j| items[i].cmp(&items[j]));
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in sorted {
+        match groups.last_mut() {
+            Some(g) if items[g[0]] == items[i] => g.push(i),
+            _ => groups.push(vec![i]),
+        }
+    }
+    if stable {
+        groups.sort_by_key(|g| g[0]);
+    }
+    let mut ic = vec![0.0; items.len()];
+    for (k, g) in groups.iter().enumerate() {
+        g.iter().for_each(|&i| ic[i] = (k + 1) as f64);
+    }
+    let ia: Vec<f64> = groups.iter().map(|g| (if last { g[g.len() - 1] } else { g[0] } + 1) as f64).collect();
+    // Before R2012b no elements gave 0×0 for 0×0 and a column for the other sizes.
+    let none = legacy && v.dims() == [0, 0];
+    let row = matches!(v.dims()[..], [1, n] if n > 0 || !legacy);
+    let n = groups.len();
+    let dims = if none { vec![0, 0] } else if row { vec![1, n] } else { vec![n, 1] };
+    let text = groups.iter().map(|g| items[g[0]].clone());
+    let c = match v {
+        Value::Str(_) => Value::Str(StrArray::from_dims(dims, text.map(Some).collect())),
+        _ => Value::Cell(CellArray::from_dims(dims, text.map(|s| Value::chars(&s)).collect())),
+    };
+    let index = |x: Vec<f64>| Value::Num(if none { Matrix::empty() } else if legacy && row { Matrix::row(x) } else { Matrix::col(x) });
+    Ok(Some(vec![c, index(ia), index(ic)]))
 }
 
-pub fn ismember_text(x: &Value, set: &Value) -> Ret {
+pub fn ismember_text(x: &Value, set: &Value, legacy: bool) -> Ret {
     let pool = text_list(set)?;
     let items = text_list(x)?;
     let d = if x.is_char() { vec![1, 1] } else { x.dims() };
-    let loc: Vec<f64> = items.iter().map(|s| pool.iter().position(|p| p == s).map(|k| (k + 1) as f64).unwrap_or(0.0)).collect();
+    let loc: Vec<f64> = items.iter().map(|s| if legacy { pool.iter().rposition(|p| p == s) } else { pool.iter().position(|p| p == s) }.map(|k| (k + 1) as f64).unwrap_or(0.0)).collect();
     Ok(Some(vec![
         Value::Num(Matrix::from_dims(d.clone(), loc.iter().map(|&l| (l > 0.0) as u8 as f64).collect()).with_kind(Kind::Logical)),
         Value::Num(Matrix::from_dims(d, loc)),
@@ -187,6 +211,12 @@ pub fn call(it: &mut Interpreter, name: &str, args: &[Value], nargout: usize) ->
         }
         "mat2str" => {
             let v = arg(a, 0, name)?;
+            // Empty arrays of every class but 0×0: zeros(1,0).
+            if let Value::Num(m) = v {
+                if m.is_empty() && m.dims != [0, 0] {
+                    return one(Value::chars(&format!("zeros({},{})", m.rows(), m.cols())));
+                }
+            }
             if v.is_char() {
                 return one(Value::chars(&format!("'{}'", v.text()?)));
             }

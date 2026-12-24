@@ -469,10 +469,59 @@ fn set_inputs(it: &mut Interpreter, a: &Value, b: &Value, rows: bool) -> R<SetDa
     Ok(SetData { a: items(&x), b: items(&y), row_a: is_row(&x.dims), row_b: is_row(&y.dims), complex, out: SetOut::Num { kind, cols: None } })
 }
 
+/// Shapes of the results of a set function before R2012b ('legacy').
+struct LegacyShape {
+    /// The results are rows.
+    row: bool,
+    /// Size of the result, and of the index vectors `ia` and `ib`, without elements.
+    empty: Dims,
+    empty_index: [Dims; 2],
+}
+
+impl LegacyShape {
+    fn new(name: &str, d: &SetData, a: &Value, b: &Value) -> R<Self> {
+        let (na, nb) = (d.a.len(), d.b.len());
+        let none = vec![0, 0];
+        let pair = |v: &Dims| [v.clone(), v.clone()];
+        if !matches!(d.out, SetOut::Num { .. }) {
+            // Texts. Two single ones make a row, except in setxor.
+            let small = na <= 1 && nb <= 1;
+            let row = d.row_a && na > 1 || d.row_b && nb > 1 || small && name == "union";
+            let vector = if row { vec![1, 0] } else { vec![0, 1] };
+            let (empty, empty_index) = match name {
+                "setdiff" if na == 0 => (a.dims(), pair(&a.dims())),
+                "setdiff" if small => (none, pair(&vec![0, 1])),
+                "setdiff" if !(d.row_a && na > 1 && d.row_b) => (vec![0, 1], pair(&vec![0, 1])),
+                "intersect" if small || na == 0 || nb == 0 => (none.clone(), pair(&none)),
+                "union" if small => (none.clone(), pair(&none)),
+                "setxor" => {
+                    let index = |n: usize| if n <= 1 { none.clone() } else { vector.clone() };
+                    (if small { none.clone() } else { vector.clone() }, [index(na), index(nb)])
+                }
+                _ => (vector.clone(), pair(&vector)),
+            };
+            return Ok(Self { row, empty, empty_index });
+        }
+        let (a, b) = (a.dims(), b.dims());
+        if [&a, &b].iter().any(|d| d.len() > 2 || d[0] > 1 && d[1] > 1) {
+            return rt("A and B must be vectors or 'rows' must be specified.");
+        }
+        let row = !(a[0] > 1 && b[1] <= 1 || b[0] > 1 && a[1] <= 1);
+        let vector = if row { vec![1, 0] } else { vec![0, 1] };
+        let (empty, empty_index) = match name {
+            "setdiff" if na == 1 || a == none && (nb == 1 || b == none) => (none.clone(), pair(&none)),
+            "union" | "setxor" if a == none && b == none => (none.clone(), pair(&none)),
+            "union" if na + nb == 0 => (vector, pair(&none)),
+            _ => (vector.clone(), pair(&vector)),
+        };
+        Ok(Self { row, empty, empty_index })
+    }
+}
+
 fn set_op(it: &mut Interpreter, name: &str, a: &[Value]) -> Ret {
     nargs(a, 2, 5)?;
     const VALID: &str = "Valid flags are 'rows', 'stable', 'sorted', 'legacy'.";
-    let (mut rows, mut stable, mut sorted) = (false, false, false);
+    let (mut rows, mut stable, mut sorted, mut legacy) = (false, false, false, false);
     for f in &a[2..] {
         if !f.is_text() {
             return rt(format!("Invalid input. {VALID}"));
@@ -482,7 +531,7 @@ fn set_op(it: &mut Interpreter, name: &str, a: &[Value]) -> Ret {
             "rows" => rows = true,
             "stable" => stable = true,
             "sorted" => sorted = true,
-            "legacy" => return rt("The 'legacy' behavior is not supported."),
+            "legacy" => legacy = true,
             _ => return rt(format!("Unrecognized flag '{t}'. {VALID}")),
         }
     }
@@ -503,8 +552,14 @@ fn set_op(it: &mut Interpreter, name: &str, a: &[Value]) -> Ret {
         }
     }
     let mut first_b: HashMap<usize, usize> = HashMap::new();
-    for (i, &r) in rep.iter().enumerate().skip(na) {
-        first_b.entry(r).or_insert(i);
+    let (mut last_a, mut last_b): (HashMap<usize, usize>, HashMap<usize, usize>) = Default::default();
+    for (i, &r) in rep.iter().enumerate() {
+        if i < na {
+            last_a.insert(r, i);
+        } else {
+            first_b.entry(r).or_insert(i);
+            last_b.insert(r, i);
+        }
     }
     let reps: Vec<usize> = if stable { (0..all.len()).filter(|&i| rep[i] == i).collect() } else { order.iter().copied().filter(|&i| rep[i] == i).collect() };
     let keep: Vec<usize> = match name {
@@ -513,10 +568,19 @@ fn set_op(it: &mut Interpreter, name: &str, a: &[Value]) -> Ret {
         "setdiff" => reps.into_iter().filter(|&i| i < na && !first_b.contains_key(&i)).collect(),
         _ => reps.into_iter().filter(|&i| i >= na || !first_b.contains_key(&i)).collect(),
     };
-    let row = if name == "setdiff" { d.row_a } else { d.row_a && d.row_b };
+    let legacy_shape = if legacy && !rows { Some(LegacyShape::new(name, &d, &a[0], &a[1])?) } else { None };
+    let row = match &legacy_shape {
+        Some(s) => s.row,
+        None if name == "setdiff" => d.row_a,
+        None => d.row_a && d.row_b,
+    };
     let items: Vec<&Item> = keep.iter().map(|&i| &all[i]).collect();
     let n = items.len();
-    let vdims = if row { vec![1, n] } else { vec![n, 1] };
+    let vdims = match &legacy_shape {
+        Some(s) if n == 0 => s.empty.clone(),
+        _ if row => vec![1, n],
+        _ => vec![n, 1],
+    };
     let c = match d.out {
         SetOut::Num { kind, cols } => {
             let mut m = match cols {
@@ -543,6 +607,21 @@ fn set_op(it: &mut Interpreter, name: &str, a: &[Value]) -> Ret {
         SetOut::Cell => Value::Cell(CellArray::from_dims(vdims, items.iter().map(|it| if let Item::Text(t) = it { Value::chars(t.as_deref().unwrap_or("")) } else { Value::empty() }).collect())),
         SetOut::Str => Value::Str(StrArray::from_dims(vdims, items.iter().map(|it| if let Item::Text(t) = it { t.clone() } else { None }).collect())),
     };
+    if legacy {
+        // The indices are those of the last occurrences, in vectors shaped like the result; an
+        // element of both arrays counts as B's in a union.
+        let index = |k: usize, v: Vec<f64>| {
+            Value::Num(match &legacy_shape {
+                Some(s) if v.is_empty() => Matrix::from_dims(s.empty_index[k].clone(), v),
+                _ if row => Matrix::row(v),
+                _ => Matrix::col(v),
+            })
+        };
+        let of_a = |i: &usize| if name == "union" && last_b.contains_key(i) { None } else { last_a.get(i).map(|&k| (k + 1) as f64) };
+        let ia = index(0, keep.iter().filter_map(of_a).collect());
+        let ib = index(1, keep.iter().filter_map(|i| last_b.get(i).map(|&k| (k - na + 1) as f64)).collect());
+        return Ok(Some(if name == "setdiff" { vec![c, ia] } else { vec![c, ia, ib] }));
+    }
     let index = |v: Vec<f64>| Value::Num(Matrix::from_dims(vec![v.len(), 1], v));
     let ia = index(keep.iter().filter(|&&i| i < na).map(|&i| (i + 1) as f64).collect());
     let ib = match name {

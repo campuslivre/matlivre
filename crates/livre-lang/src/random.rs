@@ -7,7 +7,7 @@
 
 use crate::builtins::{arg, class_option, none, one, size_args, Ret};
 use crate::class::ClassDef;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::interp::{Interpreter, OutputKind};
 use crate::value::*;
 use std::cell::RefCell;
@@ -199,6 +199,14 @@ impl Stream {
     fn state(&self) -> Vec<f64> {
         self.mt.mt.iter().map(|&w| w as f64).chain(std::iter::once(self.mt.idx as f64)).collect()
     }
+
+    /// Restores the `N + 1` words that `state` returned.
+    fn set_state(&mut self, m: &Matrix) {
+        for i in 0..N {
+            self.mt.mt[i] = m.data[i] as u32;
+        }
+        self.mt.idx = (m.data[N] as usize).min(N);
+    }
 }
 
 /// The interpreter's streams: stream 0 starts as the global stream.
@@ -237,7 +245,7 @@ fn class_def() -> Rc<ClassDef> {
         if let Some(def) = d.borrow().as_ref() {
             return def.clone();
         }
-        let src = "classdef RandStream < handle\n  properties\n    Type\n    Seed\n    NormalTransform\n  end\n  properties (Hidden)\n    Id\n  end\n  methods\n    function varargout = reset(obj, varargin)\n      varargout = matlivre_random_method('reset', max(nargout, 1), obj, varargin{:});\n    end\n  end\nend\n";
+        let src = "classdef RandStream < handle\n  properties\n    Type\n    Seed\n    NormalTransform\n  end\n  properties (Hidden)\n    Id\n  end\n  properties (Dependent)\n    State\n  end\n  methods\n    function v = get.State(obj)\n      v = matlivre_random_method('state', 1, obj);\n    end\n    function obj = set.State(obj, v)\n      matlivre_random_method('setstate', 0, obj, v);\n    end\n    function varargout = reset(obj, varargin)\n      varargout = matlivre_random_method('reset', max(nargout, 1), obj, varargin{:});\n    end\n  end\nend\n";
         let ast = crate::class::parse_classdef(src).expect("built-in class source parses");
         let def = Rc::new(ClassDef::build(ast, &[]));
         *d.borrow_mut() = Some(def.clone());
@@ -253,7 +261,7 @@ fn object(it: &mut Interpreter, id: u64) -> Value {
     let s = it.rng.get(id).clone();
     let v = Value::Object(Object {
         class: class_def(),
-        props: Rc::new(RefCell::new(vec![Value::chars("mt19937ar"), seed_value(s.seed), Value::chars(s.transform.name()), Value::num(id as f64)])),
+        props: Rc::new(RefCell::new(vec![Value::chars("mt19937ar"), seed_value(s.seed), Value::chars(s.transform.name()), Value::num(id as f64), Value::empty()])),
     });
     it.rng.objects.insert(id, v.clone());
     v
@@ -337,12 +345,36 @@ fn new_stream(it: &mut Interpreter, a: &[Value]) -> R<Value> {
 
 // ---- rng -------------------------------------------------------------------------------------
 
+fn state_value(s: &Stream) -> Value {
+    Value::Num(Matrix::from_dims(vec![N + 1, 1], s.state()).with_kind(Kind::Int(IntClass::U32)))
+}
+
 fn settings(s: &Stream) -> Value {
     let mut st = StructArray::scalar();
     st.set("Type", Value::chars("twister"));
     st.set("Seed", seed_value(s.seed));
-    st.set("State", Value::Num(Matrix::from_dims(vec![N + 1, 1], s.state()).with_kind(Kind::Int(IntClass::U32))));
+    st.set("State", state_value(s));
     Value::Struct(st)
+}
+
+/// The fields `save` keeps of a RandStream object.
+pub(crate) fn stream_fields(it: &mut Interpreter, v: &Value) -> Option<StructArray> {
+    let s = it.rng.get(stream_id(v)?).clone();
+    let Value::Struct(mut st) = settings(&s) else { return None };
+    st.set("NormalTransform", Value::chars(s.transform.name()));
+    Some(st)
+}
+
+/// A new stream from the fields of a saved one, in the state it was saved in.
+pub(crate) fn stream_from_fields(it: &mut Interpreter, s: &StructArray) -> R<Value> {
+    let mut stream = restore(s)?;
+    if let Some(t) = s.get("NormalTransform") {
+        stream.transform = Transform::parse(&t.text()?)?;
+    }
+    let id = it.rng.next;
+    it.rng.next += 1;
+    it.rng.map.insert(id, stream);
+    Ok(object(it, id))
 }
 
 fn restore(s: &StructArray) -> R<Stream> {
@@ -350,10 +382,7 @@ fn restore(s: &StructArray) -> R<Stream> {
     let mut st = Stream::new(seed, Transform::Ziggurat);
     if let Some(Value::Num(m)) = s.get("State") {
         if m.numel() == N + 1 {
-            for i in 0..N {
-                st.mt.mt[i] = m.data[i] as u32;
-            }
-            st.mt.idx = (m.data[N] as usize).min(N);
+            st.set_state(m);
         }
     }
     Ok(st)
@@ -469,8 +498,25 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
             none()
         }
         "matlivre_random_method" => {
-            // reset(s) or reset(s, seed).
             let Some(id) = a.get(2).and_then(stream_id) else { return rt("Invalid RandStream.") };
+            match arg(a, 0, name)?.text()?.as_str() {
+                "state" => return one(state_value(it.rng.get(id))),
+                "setstate" => {
+                    let Some(Value::Num(m)) = a.get(3).filter(|v| v.class_name() == "uint32") else {
+                        return rt_id("MATLAB:RandStream:set:InvalidStateClass", "State array class is invalid for a mt19937ar generator.");
+                    };
+                    if m.numel() != N + 1 {
+                        return rt_id("MATLAB:RandStream:set:InvalidStateLen", "State array length is invalid for a mt19937ar generator.");
+                    }
+                    if m.data[N] > N as f64 || m.data[..N].iter().all(|&x| x == 0.0) {
+                        return rt_id("MATLAB:RandStream:mt19937ar:InvalidState", "Invalid state for an mt19937ar generator.");
+                    }
+                    it.rng.get(id).set_state(m);
+                    return none();
+                }
+                _ => {}
+            }
+            // reset(s) or reset(s, seed).
             let s = it.rng.get(id);
             let seed = match a.get(3) {
                 Some(v) => seed_of(v)?,

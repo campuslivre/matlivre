@@ -255,6 +255,30 @@ pub fn vconcat(items: Vec<Value>) -> R<Value> {
     concat(items, 0)
 }
 
+/// A 2-D empty array of any size: in `[a, b]` and `[a; b]` it adds nothing to arrays that
+/// have elements, whether its size fits or not ([1, zeros(0,3)] is 1).
+fn is_empty_2d(d: &[usize]) -> bool {
+    d.len() == 2 && nd::numel(d) == 0
+}
+
+/// Size of `[a, b]` (`dim` 1) or `[a; b]` (`dim` 0) for 2-D empty arrays. Sizes that fit add
+/// up. Among sizes that do not, 0×1 and 1×0 give way to the others, 0×2 over 0×3 is 0×3, and
+/// 0×2 with 2×0 is 0×0.
+fn empties_dims(sizes: &[&Dims], dim: usize) -> Dims {
+    let other = 1 - dim;
+    let fit = |s: &[&Dims]| s.iter().all(|d| d[other] == s[0][other]);
+    let mut sizes: Vec<&Dims> = sizes.iter().copied().filter(|d| **d != [0, 0]).collect();
+    if !fit(&sizes) {
+        sizes.retain(|d| **d != [0, 1] && **d != [1, 0]);
+    }
+    let mut out = vec![0, 0];
+    if fit(&sizes) || sizes.iter().all(|d| d[dim] == 0) {
+        out[dim] = sizes.iter().map(|d| d[dim]).sum();
+        out[other] = sizes.iter().map(|d| d[other]).max().unwrap_or(0);
+    }
+    out
+}
+
 /// Concatenates along 0-based `dim` with MATLAB's class precedence.
 pub fn concat(items: Vec<Value>, dim: usize) -> R<Value> {
     // ['v=' ax.Visible]: next to text, an OnOffSwitchState value is the text on / off.
@@ -308,13 +332,21 @@ pub fn concat(items: Vec<Value>, dim: usize) -> R<Value> {
         return Ok(Value::Str(StrArray::from_dims(d, data)));
     }
     if items.iter().any(|v| matches!(v, Value::Cell(_))) {
-        let parts: Vec<(Dims, Vec<Value>)> = items
+        let mut parts: Vec<(Dims, Vec<Value>)> = items
             .into_iter()
             .map(|v| match v {
                 Value::Cell(c) => (c.dims, c.data),
                 other => (vec![1, 1], vec![other]),
             })
             .collect();
+        // [{}; {'a'}] is {'a'}.
+        if dim < 2 && parts.iter().all(|p| is_empty_2d(&p.0)) {
+            let sizes: Vec<&Dims> = parts.iter().map(|p| &p.0).collect();
+            return Ok(Value::Cell(CellArray::from_dims(empties_dims(&sizes, dim), Vec::new())));
+        }
+        if dim < 2 && parts.iter().any(|p| !p.1.is_empty()) {
+            parts.retain(|p| !is_empty_2d(&p.0));
+        }
         let (d, data) = nd::concat(parts, dim)?;
         return Ok(Value::Cell(CellArray::from_dims(d, data)));
     }
@@ -323,14 +355,22 @@ pub fn concat(items: Vec<Value>, dim: usize) -> R<Value> {
         for v in items {
             match v {
                 Value::Struct(s) => structs.push(s),
+                Value::Num(m) if dim < 2 && is_empty_2d(&m.dims) => {}
                 other => return rt(format!("Concatenation of struct with {} is not possible.", other.class_name())),
             }
+        }
+        // [struct([]) s] is s. An empty array that has fields still needs the same ones.
+        if structs.iter().any(|s| !s.elems.is_empty()) {
+            structs.retain(|s| !(s.fields.is_empty() && is_empty_2d(&s.dims)));
         }
         let mut first = structs.remove(0);
         let mut parts = vec![(first.dims.clone(), std::mem::take(&mut first.elems))];
         for s in structs {
             let s = align_fields(&mut first, s).map_err(|_| LangError::new("Concatenation of structures with different field names is not possible.", 0))?;
             parts.push((s.dims, s.elems));
+        }
+        if dim < 2 && parts.iter().any(|p| !p.1.is_empty()) {
+            parts.retain(|p| !is_empty_2d(&p.0));
         }
         let (d, elems) = nd::concat(parts, dim)?;
         return Ok(Value::Struct(StructArray { dims: d, fields: first.fields, elems }));
@@ -370,9 +410,15 @@ pub fn concat(items: Vec<Value>, dim: usize) -> R<Value> {
     } else if mats.iter().all(|m| m.kind == Kind::Logical) {
         kind = Kind::Logical;
     }
-    // 0×0 empties of any class (e.g. '') take part in the class choice but not the shape.
+    // Empties of any class (e.g. '') take part in the class choice but not the shape: next to
+    // an array with elements, all the 2-D ones; among empties, the 0×0 ones.
+    if dim < 2 && mats.iter().all(|m| is_empty_2d(&m.dims)) {
+        let sizes: Vec<&Dims> = mats.iter().map(|m| &m.dims).collect();
+        return Ok(Value::Num(Matrix::from_dims(empties_dims(&sizes, dim), Vec::new()).with_kind(kind)));
+    }
+    let some = dim < 2 && mats.iter().any(|m| m.numel() > 0);
     let mats: Vec<Matrix> = {
-        let kept: Vec<Matrix> = mats.iter().filter(|m| m.dims != [0, 0]).cloned().collect();
+        let kept: Vec<Matrix> = mats.iter().filter(|m| m.dims != [0, 0] && !(some && is_empty_2d(&m.dims))).cloned().collect();
         if kept.is_empty() {
             return Ok(Value::Num(Matrix::empty().with_kind(kind)));
         }

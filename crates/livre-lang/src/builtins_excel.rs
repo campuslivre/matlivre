@@ -349,6 +349,9 @@ fn xlsread(a: &[Value], nargout: usize) -> Ret {
         (Some(s), None) => (Some(s.clone()), None),
         _ => (None, None),
     };
+    // An empty sheet or range is one not given.
+    let sheet = sheet.filter(|s| s.numel() > 0);
+    let range = range.filter(|r| !r.is_empty());
     let sheet = sheet_name(&path, sheet.as_ref())?;
     let rows = read_sheet(&path, &sheet, range.as_deref())?;
     let h = rows.len();
@@ -374,6 +377,10 @@ fn xlsread(a: &[Value], nargout: usize) -> Ret {
     };
     let mut out = vec![Value::Num(num)];
     if nargout > 1 {
+        // txt ends at the last row and column with text.
+        let is_text = |c: &Cell| matches!(c, Cell::Text(_));
+        let h = (0..h).rev().find(|&i| rows[i].iter().any(is_text)).map_or(0, |i| i + 1);
+        let w = (0..w).rev().find(|&j| rows.iter().any(|r| r.get(j).is_some_and(is_text))).map_or(0, |j| j + 1);
         let txt: Vec<Value> = (0..w)
             .flat_map(|j| (0..h).map(move |i| (i, j)))
             .map(|(i, j)| match rows[i].get(j) {
