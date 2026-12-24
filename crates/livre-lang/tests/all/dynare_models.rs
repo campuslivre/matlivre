@@ -75,3 +75,33 @@ fn ordqz_solves_a_new_keynesian_model() {
         disp(norm(P - A\\[1/s; 0]) < 1e-12)";
     assert_eq!(run("nkmodel", &[], src), "1 0.5000000000 1 1\n   1\n");
 }
+
+// ---- functions and workspaces ------------------------------------------------------------
+
+#[test]
+fn persistent_variables_belong_to_their_function() {
+    // They used to be global variables: two functions with a persistent `n` shared it.
+    let counter = |name: &str, start: &str| format!("function r = {name}()\npersistent n\nif isempty(n), n = {start}; end\nn = n + 1; r = n;\nend\n");
+    let files = [("one.m", counter("one", "0")), ("two.m", counter("two", "100"))];
+    let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+    let src = "global n, n = 7;\ndisp([one() one() two() two() one() n])\n\
+        addpath('{DIR}/x'); disp(one())\nclear one; disp([one() two()])\nclear functions; disp([one() two()])\ndisp([mine() mine()])\n\
+        function r = mine()\npersistent n\nif isempty(n), n = 50; end\nn = n + 1; r = n;\nend";
+    assert_eq!(run("persistent", &files, src), "     1     2   101   102     3     7\n     4\n     1   103\n     1   101\n    51    52\n");
+}
+
+#[test]
+fn clear_leaves_the_value_of_a_global_variable() {
+    let src = "global g h\ng = 5; h = 6; clear g\ntry, disp(g), catch, disp('not here'), end\nshow()\nglobal g\ndisp(g)\n\
+        clear\ntry, disp(g), catch, disp('not here'), end\nshow()\nclear global g\nglobal g h\ndisp([isempty(g) h])\n\
+        clear all\nglobal h\ndisp(isempty(h))\nh = 1; clearvars -global\nglobal h\ndisp(isempty(h))\n\
+        function show()\nglobal g\ndisp(g + 0.5)\nend";
+    assert_eq!(run("clearglobal", &[], src), "not here\n    5.5000\n     5\nnot here\n    5.5000\n     1     6\n   1\n   1\n");
+}
+
+#[test]
+fn clear_with_a_pattern_takes_global_variables_too() {
+    let src = "global g1 g2 k\ng1 = 1; g2 = 2; k = 3; clear g*\ndisp([exist('g1') exist('g2') exist('k')])\nglobal g1 g2\ndisp([g1 g2])\n\
+        clear -regexp ^k$\ndisp(exist('k'))\nglobal k\ndisp(k)";
+    assert_eq!(run("clearpattern", &[], src), "     0     0     1\n     1     2\n     0\n     3\n");
+}

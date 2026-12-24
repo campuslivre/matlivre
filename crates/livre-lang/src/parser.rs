@@ -423,14 +423,14 @@ impl Parser {
                 StmtKind::Try { body, catch_var, catch_body }
             }
             Tok::Kw(Kw::Global) | Tok::Kw(Kw::Persistent) => {
-                self.bump();
+                let global = matches!(self.bump(), Tok::Kw(Kw::Global));
                 let mut names = Vec::new();
                 while let Tok::Ident(n) | Tok::CmdArg(n) = self.peek().clone() {
                     self.bump();
                     names.push(n);
                 }
                 self.terminator()?;
-                StmtKind::Global(names)
+                if global { StmtKind::Global(names) } else { StmtKind::Persistent(names) }
             }
             Tok::Kw(Kw::Break) => {
                 self.bump();

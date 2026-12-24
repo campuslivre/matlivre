@@ -139,6 +139,7 @@ pub enum StmtKind {
     Switch { subject: Expr, cases: Vec<(Expr, Vec<Stmt>)>, otherwise: Option<Vec<Stmt>> },
     Try { body: Vec<Stmt>, catch_var: Option<String>, catch_body: Vec<Stmt> },
     Global(Vec<String>),
+    Persistent(Vec<String>),
     Break,
     Continue,
     Return,

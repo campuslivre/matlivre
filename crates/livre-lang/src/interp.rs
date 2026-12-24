@@ -57,9 +57,13 @@ pub(crate) enum Flow {
     Return,
 }
 
+/// Separates the parts of the names of persistent variables in `global_vars`.
+const PERSISTENT: char = '\u{1f}';
+
 struct Frame {
     vars: HashMap<String, Value>,
-    globals: HashSet<String>,
+    /// The variables declared `global` or `persistent` here, with their names in `global_vars`.
+    globals: HashMap<String, String>,
     /// The user function running in this frame (for `mfilename`).
     func: Option<String>,
     /// The file whose code runs here (0: none), for resolving its local functions.
@@ -99,6 +103,8 @@ pub struct Interpreter {
     /// The functions of each loaded file by name, visible only to that file's code.
     file_locals: HashMap<usize, HashMap<String, Rc<Function>>>,
     next_file: usize,
+    /// The path of each loaded file, by file id.
+    file_paths: HashMap<usize, PathBuf>,
     path_scripts: HashMap<String, Rc<Program>>,
     classes: HashMap<String, Rc<ClassDef>>,
     not_on_path: HashSet<String>,
@@ -176,7 +182,7 @@ impl Default for Interpreter {
 impl Interpreter {
     pub fn new() -> Self {
         Self {
-            base: Frame { vars: HashMap::new(), globals: HashSet::new(), func: None, file: 0, line: 0 },
+            base: Frame { vars: HashMap::new(), globals: HashMap::new(), func: None, file: 0, line: 0 },
             frames: Vec::new(),
             global_vars: HashMap::new(),
             functions: HashMap::new(),
@@ -185,6 +191,7 @@ impl Interpreter {
             path_functions: HashMap::new(),
             file_locals: HashMap::new(),
             next_file: 0,
+            file_paths: HashMap::new(),
             path_scripts: HashMap::new(),
             classes: HashMap::new(),
             not_on_path: HashSet::new(),
@@ -481,26 +488,26 @@ impl Interpreter {
 
     pub fn get_var(&self, name: &str) -> Option<&Value> {
         let f = self.frame();
-        if f.globals.contains(name) {
-            self.global_vars.get(name)
-        } else {
-            f.vars.get(name)
+        match f.globals.get(name) {
+            Some(g) => self.global_vars.get(g),
+            None => f.vars.get(name),
         }
     }
 
     pub fn set_var(&mut self, name: &str, v: Value) {
-        if self.frame().globals.contains(name) {
-            self.global_vars.insert(name.to_string(), v);
-        } else {
-            self.frame_mut().vars.insert(name.to_string(), v);
-        }
+        match self.frame().globals.get(name) {
+            Some(g) => self.global_vars.insert(g.clone(), v),
+            None => self.frame_mut().vars.insert(name.to_string(), v),
+        };
     }
 
     fn get_var_mut(&mut self, name: &str) -> Option<&mut Value> {
-        let v = if self.frame().globals.contains(name) {
-            self.global_vars.get_mut(name)
-        } else {
-            self.frame_mut().vars.get_mut(name)
+        let v = match self.frames.last_mut().unwrap_or(&mut self.base) {
+            f if f.globals.is_empty() => f.vars.get_mut(name),
+            f => match f.globals.get(name) {
+                Some(g) => self.global_vars.get_mut(g),
+                None => f.vars.get_mut(name),
+            },
         };
         if let Some(Value::Num(m)) = v {
             m.csc.clear();
@@ -509,10 +516,9 @@ impl Interpreter {
     }
 
     fn take_var(&mut self, name: &str) -> Option<Value> {
-        let mut v = if self.frame().globals.contains(name) {
-            self.global_vars.remove(name)
-        } else {
-            self.frame_mut().vars.remove(name)
+        let mut v = match self.frame().globals.get(name).cloned() {
+            Some(g) => self.global_vars.remove(&g),
+            None => self.frame_mut().vars.remove(name),
         };
         if let Some(Value::Num(m)) = &mut v {
             m.csc.clear();
@@ -520,7 +526,13 @@ impl Interpreter {
         v
     }
 
+    /// `clear name`. A global variable leaves the workspace but keeps its value, for the other
+    /// functions that declare it.
     pub(crate) fn remove_var(&mut self, name: &str) {
+        if self.frame().globals.get(name).is_some_and(|g| g == name) {
+            self.frame_mut().globals.remove(name);
+            return;
+        }
         if let Some(v) = self.take_var(name) {
             crate::builtins_validate::run_cleanup(self, &v);
         }
@@ -537,12 +549,39 @@ impl Interpreter {
     pub(crate) fn var_names_with_globals(&self) -> Vec<String> {
         let f = self.frame();
         let mut v: Vec<String> = f.vars.keys().cloned().collect();
-        v.extend(f.globals.iter().filter(|g| self.global_vars.contains_key(g.as_str()) && !f.vars.contains_key(g.as_str())).cloned());
+        v.extend(f.globals.iter().filter(|(n, g)| self.global_vars.contains_key(g.as_str()) && !f.vars.contains_key(n.as_str())).map(|(n, _)| n.clone()));
         v.sort();
         v
     }
 
+    /// The variables declared `global` in the workspace.
+    pub(crate) fn global_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.frame().globals.iter().filter(|(n, g)| n == g).map(|(n, _)| n.clone()).collect();
+        v.sort();
+        v
+    }
+
+    /// `clear global names`: removes global variables from every workspace (all when `names`
+    /// is empty).
+    pub(crate) fn clear_globals(&mut self, names: &[String]) {
+        let gone = |g: &str| !g.contains(PERSISTENT) && (names.is_empty() || names.iter().any(|n| n == g));
+        self.global_vars.retain(|g, _| !gone(g));
+        for f in self.frames.iter_mut().chain([&mut self.base]) {
+            f.globals.retain(|_, g| !gone(g));
+        }
+    }
+
+    /// The name in `global_vars` of the running function's persistent variable `name`. It is
+    /// made from the function's file, so that it lasts when the file is read again after the
+    /// search path changes.
+    fn persistent_key(&self, name: &str) -> String {
+        let f = self.frame();
+        let file = self.file_paths.get(&f.file).map(|p| p.display().to_string()).unwrap_or_default();
+        format!("{file}{PERSISTENT}{}{PERSISTENT}{name}", f.func.as_deref().unwrap_or_default())
+    }
+
     pub(crate) fn clear_current_scope(&mut self) {
+        self.frame_mut().globals.retain(|n, g| n != g);
         let vars: Vec<Value> = self.frame_mut().vars.drain().map(|(_, v)| v).collect();
         for v in &vars {
             crate::builtins_validate::run_cleanup(self, v);
@@ -657,6 +696,7 @@ impl Interpreter {
                 m.file = file_id;
             }
         }
+        self.file_paths.insert(file_id, file);
         let main = prog.functions[0].clone();
         self.file_locals.insert(file_id, prog.functions.iter().map(|f| (f.name.clone(), f.clone())).collect());
         for f in &prog.functions {
@@ -670,6 +710,22 @@ impl Interpreter {
         }
         self.path_functions.insert(name.to_string(), main.clone());
         Some(main)
+    }
+
+    /// `clear name`: the persistent variables of the function, and of the other functions of its
+    /// file, start again. `clear functions` does so for all of them.
+    pub(crate) fn forget_function(&mut self, name: &str) {
+        if name == "functions" {
+            self.global_vars.retain(|g, _| !g.contains(PERSISTENT));
+            return;
+        }
+        let file = self.path_functions.get(name).and_then(|f| self.file_paths.get(&f.file)).map(|p| p.display().to_string());
+        let of_it = |g: &str| match (&file, g.split_once(PERSISTENT)) {
+            (Some(p), Some((file, _))) => file == p,
+            (None, Some(("", rest))) => rest.split(PERSISTENT).next() == Some(name),
+            _ => false,
+        };
+        self.global_vars.retain(|g, _| !of_it(g));
     }
 
     /// Loads (once) a classdef class from the search path, with its superclasses.
@@ -1181,13 +1237,21 @@ impl Interpreter {
             StmtKind::Global(names) => {
                 for n in names {
                     let local = self.frame_mut().vars.remove(n);
-                    self.frame_mut().globals.insert(n.clone());
+                    self.frame_mut().globals.insert(n.clone(), n.clone());
                     let slot = self.global_vars.entry(n.clone()).or_insert_with(Value::empty);
                     if let Some(v) = local {
                         if matches!(slot, Value::Num(m) if m.is_empty()) {
                             *slot = v;
                         }
                     }
+                }
+            }
+            StmtKind::Persistent(names) => {
+                for n in names {
+                    let key = self.persistent_key(n);
+                    self.global_vars.entry(key.clone()).or_insert_with(Value::empty);
+                    self.frame_mut().vars.remove(n);
+                    self.frame_mut().globals.insert(n.clone(), key);
                 }
             }
             StmtKind::Break => return Ok(Flow::Break),
@@ -1480,7 +1544,7 @@ impl Interpreter {
     /// Assigns `rhs` to the target `name` reached through the subscripts `resolved`.
     fn assign_resolved(&mut self, name: &str, resolved: &[Resolved], rhs: Value) -> R<()> {
         // Hot paths mutate the variable in place (no copy of large arrays per assignment).
-        let rhs = if self.frame().globals.contains(name) {
+        let rhs = if self.frame().globals.contains_key(name) {
             rhs
         } else {
             match self.frame_mut().vars.get_mut(name) {
@@ -2306,7 +2370,7 @@ If you want to design a new filter with different specifications, use the design
     }
 
     fn eval_in_class_scope(&mut self, e: &Expr) -> R<Value> {
-        self.frames.push(Frame { vars: HashMap::new(), globals: HashSet::new(), func: None, file: 0, line: 0 });
+        self.frames.push(Frame { vars: HashMap::new(), globals: HashMap::new(), func: None, file: 0, line: 0 });
         let r = self.eval(e);
         self.frames.pop();
         r
@@ -2332,7 +2396,7 @@ If you want to design a new filter with different specifications, use the design
         for (k, a) in args.iter().enumerate() {
             match a {
                 Expr::CellIndex(..) | Expr::Field(..) | Expr::Colon => return Ok(None),
-                Expr::Ident(n) if !self.frame().globals.contains(n.as_str()) => {
+                Expr::Ident(n) if !self.frame().globals.contains_key(n.as_str()) => {
                     if matches!(self.frame().vars.get(n.as_str()), Some(Value::Num(m)) if m.numel() >= 4096) {
                         if lent.iter().any(|(_, o, _)| o == n) {
                             return Ok(None);
@@ -2343,7 +2407,7 @@ If you want to design a new filter with different specifications, use the design
                 // `var(:)` is lent too, with its shape flattened for the call.
                 Expr::Index(base, idx) if idx.len() == 1 && matches!(idx[0], Expr::Colon) => {
                     if let Expr::Ident(n) = base.as_ref() {
-                        if !self.frame().globals.contains(n.as_str()) && matches!(self.frame().vars.get(n.as_str()), Some(Value::Num(m)) if m.numel() >= 4096 && !m.sparse) {
+                        if !self.frame().globals.contains_key(n.as_str()) && matches!(self.frame().vars.get(n.as_str()), Some(Value::Num(m)) if m.numel() >= 4096 && !m.sparse) {
                             if lent.iter().any(|(_, o, _)| o == n) {
                                 return Ok(None);
                             }
@@ -2603,7 +2667,7 @@ If you want to design a new filter with different specifications, use the design
                     vars.insert("varargin".into(), Value::Cell(CellArray::row(rest)));
                 }
                 let file = self.cur_file();
-                self.frames.push(Frame { vars, globals: HashSet::new(), func: None, file, line: 0 });
+                self.frames.push(Frame { vars, globals: HashMap::new(), func: None, file, line: 0 });
                 let r = self.eval_multi(&f.body, nargout);
                 self.frames.pop();
                 self.depth -= 1;
@@ -2802,7 +2866,7 @@ If you want to design a new filter with different specifications, use the design
         let nargin = nargin + nv_args.len();
         vars.insert("nargin".into(), Value::num(nargin as f64));
         vars.insert("nargout".into(), Value::num(nargout as f64));
-        self.frames.push(Frame { vars, globals: HashSet::new(), func: Some(f.name.clone()), file: f.file, line: 0 });
+        self.frames.push(Frame { vars, globals: HashMap::new(), func: Some(f.name.clone()), file: f.file, line: 0 });
         let r = if f.args.is_empty() { Ok(()) } else { self.check_arguments(f, nv_param.as_deref(), nargin - nv_args.len(), nv_args) };
         let r = match r {
             Ok(()) => self.exec_block(&f.body),

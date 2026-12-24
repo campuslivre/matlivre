@@ -338,17 +338,21 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
             none()
         }
         "clearvars" => {
-            let args = texts(a)?;
+            let mut args = texts(a)?;
+            let global = args.iter().any(|s| s == "-global");
+            args.retain(|s| s != "-global");
             let (keep_pos, regexp) = (args.iter().position(|s| s == "-except"), args.iter().any(|s| s == "-regexp"));
             let (targets, keep): (Vec<String>, Vec<String>) = match keep_pos {
                 Some(p) => (args[..p].iter().filter(|s| *s != "-regexp").cloned().collect(), args[p + 1..].iter().filter(|s| *s != "-regexp").cloned().collect()),
                 None => (args.iter().filter(|s| *s != "-regexp").cloned().collect(), Vec::new()),
             };
             let matches = |pat: &str, n: &str| if regexp { regex_lite_match(pat, n) } else { wildcard(pat, n) };
-            for n in it.var_names() {
+            for n in if global { it.global_names() } else { it.var_names() } {
                 let targeted = targets.is_empty() || targets.iter().any(|t| matches(t, &n));
                 let kept = keep.iter().any(|k| matches(k, &n));
-                if targeted && !kept {
+                if targeted && !kept && global {
+                    it.clear_globals(&[n]);
+                } else if targeted && !kept {
                     it.remove_var(&n);
                 }
             }
