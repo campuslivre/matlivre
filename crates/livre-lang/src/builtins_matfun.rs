@@ -1957,13 +1957,6 @@ fn swap_blocks(s: &mut M, mut t: Option<&mut M>, q: &mut M, z: &mut M, k: usize,
             }
         }
     }
-    if let Some(t) = t.as_deref_mut() {
-        for i in k..k + m {
-            for j in k..i {
-                t.set(i, j, ZERO);
-            }
-        }
-    }
     let clean = |s: &mut M, t: Option<&mut M>, q: &mut M, z: &mut M, start: usize, size: usize| {
         if size == 1 {
             return;

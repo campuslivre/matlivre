@@ -1,0 +1,77 @@
+//! What solving, simulating and estimating DSGE models with Dynare needs from the language and
+//! the libraries. Found by running Dynare 6.0 and 7.1 in MatLivre and comparing its results with the
+//! same runs in Octave 8.4 and in MATLAB R2021b (Dynare 7.2). The expected values were checked in
+//! that MATLAB, but for its blank lines between numbers and the files that `print` writes.
+
+use livre_lang::{Interpreter, OutputKind};
+use std::path::PathBuf;
+
+/// A fresh folder with `files` (relative paths; `{DIR}` in their text becomes the folder).
+fn folder(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("matlivre-dynare-models-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in files {
+        let p = dir.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text.replace("{DIR}", &dir.display().to_string())).unwrap();
+    }
+    dir
+}
+
+fn outputs(it: &mut Interpreter) -> String {
+    it.take_outputs()
+        .into_iter()
+        .filter_map(|o| match o.kind {
+            OutputKind::Value { text, .. } => Some(format!("{text}\n")),
+            OutputKind::Text(t) => Some(t),
+            OutputKind::Error(e) => Some(format!("Error: {e}\n")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Runs `src` with the folder of `files` on the search path (never `cd`: the current folder is
+/// shared by the tests running in parallel) and returns the command window text.
+fn run(tag: &str, files: &[(&str, &str)], src: &str) -> String {
+    let dir = folder(tag, files);
+    let mut it = Interpreter::new();
+    it.set_search_path(vec![dir.clone()]);
+    let _ = it.run_source(&src.replace("{DIR}", &dir.display().to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+    outputs(&mut it)
+}
+
+// ---- linear algebra ----------------------------------------------------------------------
+
+#[test]
+fn ordqz_keeps_the_pencil_with_complex_pairs() {
+    // Reordering a 2-by-2 block used to drop T's subdiagonal before restoring its triangular
+    // form: Q*A*Z = S still held, Q*B*Z = T did not, and the eigenvalues changed.
+    let src = "rng(3); worst = 0; wrong = 0; pairs = 0;\n\
+        for k = 1:60\n\
+          n = 3 + mod(k, 7); A = randn(n); B = randn(n);\n\
+          [S, T, Q, Z] = qz(A, B, 'real'); e = ordeig(S, T); stable = abs(e) < 1;\n\
+          pairs = pairs + any(imag(e) ~= 0);\n\
+          [S, T, Q, Z] = ordqz(S, T, Q, Z, stable); f = ordeig(S, T); m = sum(stable);\n\
+          worst = max([worst, norm(Q*A*Z - S), norm(Q*B*Z - T), norm(Q*Q' - eye(n)), norm(Z*Z' - eye(n)), norm(tril(T, -1))]);\n\
+          wrong = wrong + ~(all(abs(f(1:m)) < 1) && all(abs(f(m+1:end)) >= 1));\n\
+        end\n\
+        disp([worst < 1e-10, wrong, pairs > 30])";
+    assert_eq!(run("ordqz", &[], src), "     1     0     1\n");
+}
+
+#[test]
+fn ordqz_solves_a_new_keynesian_model() {
+    // Two jump variables (output gap, inflation) and an exogenous state (rho = 0.5) under a
+    // Taylor rule: the unstable roots are a complex pair, and the stable one must stay 0.5.
+    let src = "s = 1.5; b = 0.99; k = 0.15; pp = 1.5; py = 0.125; rho = 0.5;\n\
+        E = [1 0 0; 1 1/s 0; 0 b 0]; E(1, :) = [0 0 1]; E(2, 3) = 0;\n\
+        F = [0 0 rho; 1+py/s pp/s -1/s; -k 1 0];\n\
+        [S, T, Q, Z] = qz(F, E, 'real'); e = ordeig(S, T);\n\
+        [S, T, Q, Z] = ordqz(S, T, Q, Z, abs(e) < 1); f = ordeig(S, T);\n\
+        fprintf('%d %.10f %d %d\\n', any(imag(e) ~= 0), f(1), norm(Q*E*Z - T) < 1e-12, max(abs(sort(abs(e)) - sort(abs(f)))) < 1e-12);\n\
+        P = Z(1:2, 1)/Z(3, 1); A = [1+py/s-rho, (pp-rho)/s; -k, 1-b*rho];\n\
+        disp(norm(P - A\\[1/s; 0]) < 1e-12)";
+    assert_eq!(run("nkmodel", &[], src), "1 0.5000000000 1 1\n   1\n");
+}
