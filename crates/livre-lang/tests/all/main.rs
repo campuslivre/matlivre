@@ -13,6 +13,7 @@ mod dates;
 mod dates_types;
 mod difftest;
 mod dynare_compat;
+mod dynare_models;
 mod elfun;
 mod elmat;
 mod error_stacks;

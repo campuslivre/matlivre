@@ -349,8 +349,8 @@ pub fn summary(v: &Value, f: NumFormat) -> String {
 
 pub fn func_text(fv: &crate::value::FuncValue) -> String {
     match fv {
-        crate::value::FuncValue::Named(n) => format!("@{n}"),
         crate::value::FuncValue::Anon { f, .. } => f.text.clone(),
+        named => format!("@{}", named.name().unwrap_or_default()),
     }
 }
 

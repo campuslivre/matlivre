@@ -423,14 +423,14 @@ impl Parser {
                 StmtKind::Try { body, catch_var, catch_body }
             }
             Tok::Kw(Kw::Global) | Tok::Kw(Kw::Persistent) => {
-                self.bump();
+                let global = matches!(self.bump(), Tok::Kw(Kw::Global));
                 let mut names = Vec::new();
                 while let Tok::Ident(n) | Tok::CmdArg(n) = self.peek().clone() {
                     self.bump();
                     names.push(n);
                 }
                 self.terminator()?;
-                StmtKind::Global(names)
+                if global { StmtKind::Global(names) } else { StmtKind::Persistent(names) }
             }
             Tok::Kw(Kw::Break) => {
                 self.bump();
@@ -757,10 +757,8 @@ impl Parser {
             }
             Tok::Kw(Kw::End) if self.index_depth > 0 => Ok(Expr::End),
             Tok::Op("(") => {
-                let saved = self.index_depth;
-                self.index_depth = 0;
+                // (`end` keeps its meaning inside parentheses: x(1:(end-1)).)
                 let e = self.expr()?;
-                self.index_depth = saved;
                 self.expect_op(")")?;
                 // Parenthesized expressions are values: `(a)(1)` is not supported, but
                 // wrapping keeps `(x)'` correct.

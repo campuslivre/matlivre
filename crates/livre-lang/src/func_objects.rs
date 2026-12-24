@@ -233,11 +233,7 @@ fn memoize(a: &[Value]) -> R<Value> {
     let Some(Value::Func(f)) = a.first() else {
         return rt("Input must be a function handle.");
     };
-    let same = |g: &FuncValue| match (f, g) {
-        (FuncValue::Named(x), FuncValue::Named(y)) => x == y,
-        (FuncValue::Anon { f: x, .. }, FuncValue::Anon { f: y, .. }) => Rc::ptr_eq(x, y),
-        _ => false,
-    };
+    let same = |g: &FuncValue| f == g;
     if let Some(v) = MEMOIZED.with(|m| m.borrow().iter().find(|(g, _)| same(g)).map(|(_, v)| v.clone())) {
         return Ok(v);
     }

@@ -3023,8 +3023,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
         }
         "func2str" => match arg(a, 0, name)? {
             // A named handle gives its bare name (func2str(@sin) is 'sin'), an anonymous one its text.
-            Value::Func(crate::value::FuncValue::Named(n)) => one(Value::chars(n)),
-            Value::Func(f) => one(Value::chars(&crate::display::func_text(f))),
+            Value::Func(f) => one(Value::chars(&f.name().unwrap_or_else(|| crate::display::func_text(f)))),
             _ => rt("Input must be a function handle."),
         },
         "str2func" => {
@@ -3033,7 +3032,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 let e = crate::parser::parse_expr(&s)?;
                 one(it.eval(&e)?)
             } else {
-                one(Value::Func(FuncValue::Named(s)))
+                one(Value::Func(it.function_handle(&s)))
             }
         }
         "arrayfun" | "cellfun" => {
@@ -3187,8 +3186,15 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
         "pause" | "drawnow" | "clc" | "validateattributes" | "narginchk" | "nargchk" => none(),
         "pwd" => one(Value::chars(&std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default())),
         "clear" => {
-            if a.is_empty() || a.iter().any(|v| v.text().map(|s| s == "all" || s == "variables").unwrap_or(false)) {
+            let first = a.first().and_then(|v| v.text().ok()).unwrap_or_default();
+            if matches!(first.as_str(), "global" | "-global") {
+                it.clear_globals(&a[1..].iter().map(|v| v.text()).collect::<R<Vec<_>>>()?);
+            } else if a.is_empty() || a.iter().any(|v| v.text().map(|s| s == "all" || s == "variables").unwrap_or(false)) {
                 it.clear_current_scope();
+                if a.iter().any(|v| v.text().is_ok_and(|s| s == "all")) {
+                    it.clear_globals(&[]);
+                    it.forget_function("functions");
+                }
             } else {
                 // Names, wildcards (`a*`), or regular expressions after `-regexp`.
                 let mut regexp = false;
@@ -3200,7 +3206,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                     }
                     if regexp {
                         let re = fancy_regex::Regex::new(&pat).map_err(|e| LangError::new(e.to_string(), 0))?;
-                        for n in it.var_names() {
+                        for n in it.var_names_with_globals() {
                             if re.is_match(&n).unwrap_or(false) {
                                 it.remove_var(&n);
                             }
@@ -3208,13 +3214,14 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                     } else if pat.contains('*') {
                         let re = format!("^{}$", pat.split('*').map(fancy_regex::escape).collect::<Vec<_>>().join(".*"));
                         let re = fancy_regex::Regex::new(&re).map_err(|e| LangError::new(e.to_string(), 0))?;
-                        for n in it.var_names() {
+                        for n in it.var_names_with_globals() {
                             if re.is_match(&n).unwrap_or(false) {
                                 it.remove_var(&n);
                             }
                         }
                     } else {
                         it.remove_var(&pat);
+                        it.forget_function(&pat);
                     }
                 }
             }
