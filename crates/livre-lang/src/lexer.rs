@@ -518,6 +518,11 @@ impl<'a> Lexer<'a> {
         if c == b'+' && matches!(self.peek(k + 1), b'\n' | b'\r' | 0 | b';' | b',') {
             return true;
         }
+        // `figure 2`, `disp 'text'` and `disp "text"` (whose quotes are part of the word): a
+        // number or a text right after a name is no expression either.
+        if c.is_ascii_digit() || matches!(c, b'\'' | b'"') && !matches!(self.peek(k + 1), b' ' | b'\t' | b'\r' | b'\n' | 0 | b';' | b',') {
+            return true;
+        }
         if !(c.is_ascii_alphabetic() || c == b'-') {
             return false;
         }

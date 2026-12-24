@@ -757,10 +757,8 @@ impl Parser {
             }
             Tok::Kw(Kw::End) if self.index_depth > 0 => Ok(Expr::End),
             Tok::Op("(") => {
-                let saved = self.index_depth;
-                self.index_depth = 0;
+                // (`end` keeps its meaning inside parentheses: x(1:(end-1)).)
                 let e = self.expr()?;
-                self.index_depth = saved;
                 self.expect_op(")")?;
                 // Parenthesized expressions are values: `(a)(1)` is not supported, but
                 // wrapping keeps `(x)'` correct.

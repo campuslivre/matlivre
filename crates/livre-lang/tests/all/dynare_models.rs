@@ -137,3 +137,16 @@ fn a_script_file_may_have_local_functions() {
     let expected = "MATLAB:scriptNotAFunction\nExecution of script work as a function is not supported:\n/work.m\n";
     assert_eq!(run("scriptargs", &files, src).replace('\\', "/"), expected);
 }
+
+#[test]
+fn end_inside_parentheses_and_text_after_a_command() {
+    let src = "x = 1:5; disp(x(1:(end-1))), disp(x((end))), x(2:(end-1)) = 0; disp(x)\ndisp 'two words'\ndisp 'it''s'\ndisp \"q\"\nformat 'short'";
+    assert_eq!(run("parens", &[], src), "     1     2     3     4\n     5\n     1     0     0     0     5\ntwo words\nit's\n\"q\"\n");
+}
+
+#[test]
+fn a_number_after_a_function_name_is_a_command_argument() {
+    // dseries runs `from 1950Q2 to 2049Q4 do y(t) = ...`.
+    let files = [("lib/words.m", "function words(varargin)\nfprintf('[%s]', varargin{:}); fprintf('\\n')\nend\n")];
+    assert_eq!(run("command", &files, "addpath('{DIR}/lib')\nwords 1950Q2 to 2049Q4 do y(t) = y(t-1)\n"), "[1950Q2][to][2049Q4][do][y(t)][=][y(t-1)]\n");
+}
