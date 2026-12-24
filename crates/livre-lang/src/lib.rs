@@ -64,6 +64,7 @@ pub mod nd;
 pub mod ode_objects;
 pub mod ops;
 pub mod parser;
+pub mod scope;
 pub mod patterns;
 pub mod polyfun_classes;
 pub mod polyshape;

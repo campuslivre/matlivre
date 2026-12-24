@@ -17,6 +17,7 @@ use crate::graphics::{ExportFormat, Figure};
 use crate::indexing::{self, to_index_arg};
 use crate::nd::{self, Dims, IndexArg};
 use crate::ops;
+use crate::scope::Scope;
 use crate::value::*;
 
 type R<T> = Result<T, LangError>;
@@ -70,6 +71,23 @@ struct Frame {
     file: usize,
     /// The line of the statement this frame is running (for error stacks).
     line: usize,
+    /// The scope of the running call, when its function is nested or has nested functions; for
+    /// an anonymous function, the scope it was created in.
+    scope: Option<Rc<Scope>>,
+}
+
+impl Frame {
+    fn new(vars: HashMap<String, Value>, func: Option<String>, file: usize, scope: Option<Rc<Scope>>) -> Frame {
+        Frame { vars, globals: HashMap::new(), func, file, line: 0, scope }
+    }
+
+    /// Whether this frame's `name` is the variable of that name of the call `owner`.
+    fn holds(&self, name: &str, owner: &Rc<Scope>) -> bool {
+        // (An anonymous function has its own copies of what it captured.)
+        let Some(s) = self.scope.as_ref().filter(|_| self.func.is_some()) else { return false };
+        let levels = s.func.outer_vars.iter().find(|(n, _)| n == name).map_or(0, |(_, k)| *k);
+        s.out(levels).is_some_and(|s| Rc::ptr_eq(s, owner))
+    }
 }
 
 /// Where a function's code comes from: the file's name (without extension), its path, and
@@ -198,7 +216,7 @@ impl Default for Interpreter {
 impl Interpreter {
     pub fn new() -> Self {
         Self {
-            base: Frame { vars: HashMap::new(), globals: HashMap::new(), func: None, file: 0, line: 0 },
+            base: Frame::new(HashMap::new(), None, 0, None),
             frames: Vec::new(),
             global_vars: HashMap::new(),
             functions: HashMap::new(),
@@ -624,7 +642,11 @@ impl Interpreter {
     fn persistent_key(&self, name: &str) -> String {
         let f = self.frame();
         let file = self.file_paths.get(&f.file).map(|p| p.display().to_string()).unwrap_or_default();
-        format!("{file}{PERSISTENT}{}{PERSISTENT}{name}", f.func.as_deref().unwrap_or_default())
+        let func = match &f.scope {
+            Some(s) => std::iter::successors(Some(s), |s| s.outer.as_ref()).map(|s| s.func.name.as_str()).collect::<Vec<_>>().join("/"),
+            None => f.func.clone().unwrap_or_default(),
+        };
+        format!("{file}{PERSISTENT}{func}{PERSISTENT}{name}")
     }
 
     pub(crate) fn clear_current_scope(&mut self) {
@@ -762,33 +784,19 @@ impl Interpreter {
         r
     }
 
-    /// A handle to the function that `name` calls here. One that only this file's code can call
-    /// (local or private) is bound to the handle, which works wherever it is called.
-    pub(crate) fn function_handle(&mut self, name: &str) -> FuncValue {
-        let file = self.cur_file();
-        let local = if file == 0 { self.functions.get(name) } else { self.file_locals.get(&file).and_then(|m| m.get(name)) };
-        match local.cloned().or_else(|| self.private_function(file, name)) {
-            Some(f) => FuncValue::Bound(f),
-            None => FuncValue::Named(name.to_string()),
-        }
-    }
-
-    /// The path of the file a function was read from.
-    pub(crate) fn path_of(&self, f: &Function) -> String {
-        self.file_paths.get(&f.file).map(|p| p.display().to_string()).unwrap_or_default()
-    }
-
     /// Gives the functions of a file just read their file id, and records what running them
     /// needs: each other (local functions), the `private` folder next to the file, and the
     /// source for error reports.
     fn register_file(&mut self, file: &Path, src: &str, functions: &mut [Rc<Function>]) -> usize {
         self.next_file += 1;
         let id = self.next_file;
-        for f in functions.iter_mut() {
-            if let Some(m) = Rc::get_mut(f) {
-                m.file = id;
+        fn mark(functions: &mut [Rc<Function>], id: usize) {
+            for f in functions.iter_mut().filter_map(Rc::get_mut) {
+                f.file = id;
+                mark(&mut f.nested, id);
             }
         }
+        mark(functions, id);
         self.file_locals.insert(id, functions.iter().map(|f| (f.name.clone(), f.clone())).collect());
         let code = CodeSource {
             stem: file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
@@ -853,6 +861,25 @@ impl Interpreter {
         let f = load(self);
         self.private_functions.insert(key, f.clone());
         f
+    }
+
+    /// A handle to the function that `name` calls here. One that only this file's code can call
+    /// (nested, local or private) is bound to the handle, which works wherever it is called.
+    pub(crate) fn function_handle(&mut self, name: &str) -> FuncValue {
+        if let Some((f, scope)) = self.frame().scope.as_ref().and_then(|s| s.find(name)) {
+            return FuncValue::Bound { f, scope: Some(scope) };
+        }
+        let file = self.cur_file();
+        let local = if file == 0 { self.functions.get(name) } else { self.file_locals.get(&file).and_then(|m| m.get(name)) };
+        match local.cloned().or_else(|| self.private_function(file, name)) {
+            Some(f) => FuncValue::Bound { f, scope: None },
+            None => FuncValue::Named(name.to_string()),
+        }
+    }
+
+    /// The path of the file a function was read from.
+    pub(crate) fn path_of(&self, f: &Function) -> String {
+        self.file_paths.get(&f.file).map(|p| p.display().to_string()).unwrap_or_default()
     }
 
     /// The path of the file whose code is running, for `mfilename` (None at the command line).
@@ -2183,7 +2210,7 @@ If you want to design a new filter with different specifications, use the design
                         }
                     }
                 }
-                Ok(Value::Func(FuncValue::Anon { f: f.clone(), captured: Rc::new(captured), file: self.cur_file() }))
+                Ok(Value::Func(FuncValue::Anon { f: f.clone(), captured: Rc::new(captured), file: self.cur_file(), scope: self.frame().scope.clone() }))
             }
             Expr::FuncHandle(n) => Ok(Value::Func(self.function_handle(n))),
             _ => {
@@ -2787,7 +2814,7 @@ If you want to design a new filter with different specifications, use the design
     }
 
     fn eval_in_class_scope(&mut self, e: &Expr) -> R<Value> {
-        self.frames.push(Frame { vars: HashMap::new(), globals: HashMap::new(), func: None, file: 0, line: 0 });
+        self.frames.push(Frame::new(HashMap::new(), None, 0, None));
         let r = self.eval(e);
         self.frames.pop();
         r
@@ -3033,6 +3060,9 @@ If you want to design a new filter with different specifications, use the design
     }
 
     pub fn call_function(&mut self, name: &str, args: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
+        if let Some((f, scope)) = self.frame().scope.as_ref().and_then(|s| s.find(name)) {
+            return self.call_user_with(&f, args, nargout, None, Some(scope));
+        }
         let file = self.cur_file();
         if file != 0 {
             if let Some(f) = self.file_locals.get(&file).and_then(|m| m.get(name)).cloned() {
@@ -3086,8 +3116,9 @@ If you want to design a new filter with different specifications, use the design
     pub fn call_value(&mut self, f: &FuncValue, args: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
         match f {
             FuncValue::Named(n) => self.call_function(n, args, nargout),
-            FuncValue::Bound(f) => self.call_user(f, args, nargout),
-            FuncValue::Anon { f, captured, file } => {
+            FuncValue::Bound { f, scope: None } => self.call_user(f, args, nargout),
+            FuncValue::Bound { f, scope } => self.call_user_with(f, args, nargout, None, scope.clone()),
+            FuncValue::Anon { f, captured, file, scope } => {
                 let has_varargin = f.params.last().is_some_and(|p| p == "varargin");
                 let fixed = f.params.len() - usize::from(has_varargin);
                 if args.len() > fixed && !has_varargin {
@@ -3103,7 +3134,7 @@ If you want to design a new filter with different specifications, use the design
                 if has_varargin {
                     vars.insert("varargin".into(), Value::Cell(CellArray::row(rest)));
                 }
-                self.frames.push(Frame { vars, globals: HashMap::new(), func: None, file: *file, line: 0 });
+                self.frames.push(Frame::new(vars, None, *file, scope.clone()));
                 let r = self.eval_multi(&f.body, nargout);
                 self.frames.pop();
                 self.depth -= 1;
@@ -3223,7 +3254,7 @@ If you want to design a new filter with different specifications, use the design
         }
         let out_name = ctor.outputs.first().cloned().unwrap_or_else(|| "obj".into());
         self.class_stack.push(c.clone());
-        let r = self.call_user_with(&ctor, args, 1, Some((out_name, obj)));
+        let r = self.call_user_with(&ctor, args, 1, Some((out_name, obj)), None);
         self.class_stack.pop();
         let mut out = r?;
         if out.is_empty() {
@@ -3249,16 +3280,39 @@ If you want to design a new filter with different specifications, use the design
         }
     }
 
+    /// Moves the variables that nested function `f` shares with the functions around it into
+    /// its workspace. Returns where each came from (also those not set yet), to put it back.
+    fn borrow_outer<'a>(&mut self, f: &'a Function, outer: &Rc<Scope>, vars: &mut HashMap<String, Value>) -> Vec<(&'a String, Lender)> {
+        let mut out = Vec::with_capacity(f.outer_vars.len());
+        for (n, levels) in &f.outer_vars {
+            let Some(owner) = outer.out(levels - 1) else { continue };
+            let from = match self.frames.iter().rposition(|fr| fr.holds(n, owner)) {
+                Some(k) => Lender::Frame(k),
+                None => Lender::Scope(owner.clone()),
+            };
+            let v = match &from {
+                Lender::Frame(k) => self.frames[*k].vars.remove(n),
+                Lender::Scope(s) => s.vars.borrow_mut().remove(n),
+            };
+            if let Some(v) = v {
+                vars.insert(n.clone(), v);
+            }
+            out.push((n, from));
+        }
+        out
+    }
+
     fn call_user(&mut self, f: &Rc<Function>, args: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
         if nargout <= 1 && f.args.is_empty() {
             if let Some(r) = self.try_jit_call(f, &args)? {
                 return Ok(vec![r]);
             }
         }
-        self.call_user_with(f, args, nargout, None)
+        self.call_user_with(f, args, nargout, None, None)
     }
 
-    fn call_user_with(&mut self, f: &Rc<Function>, args: Vec<Value>, nargout: usize, preset: Option<(String, Value)>) -> R<Vec<Value>> {
+    /// `outer` is the scope of the call a nested function runs in.
+    fn call_user_with(&mut self, f: &Rc<Function>, args: Vec<Value>, nargout: usize, preset: Option<(String, Value)>, outer: Option<Rc<Scope>>) -> R<Vec<Value>> {
         let mut args = args;
         // With an arguments block, the name-value structure's parameter takes the trailing
         // Name,Value pairs, which are bound after the positional arguments.
@@ -3302,14 +3356,23 @@ If you want to design a new filter with different specifications, use the design
         let nargin = nargin + nv_args.len();
         vars.insert("nargin".into(), Value::num(nargin as f64));
         vars.insert("nargout".into(), Value::num(nargout as f64));
-        self.frames.push(Frame { vars, globals: HashMap::new(), func: Some(f.name.clone()), file: f.file, line: 0 });
+        let scope = f.shares_variables().then(|| Scope::new(f.clone(), outer.clone()));
+        let borrowed = outer.map(|o| self.borrow_outer(f, &o, &mut vars)).unwrap_or_default();
+        self.frames.push(Frame::new(vars, Some(f.name.clone()), f.file, scope));
         let r = if f.args.is_empty() { Ok(()) } else { self.check_arguments(f, nv_param.as_deref(), nargin - nv_args.len(), nv_args) };
         let r = match r {
             Ok(()) => self.exec_block(&f.body),
             Err(e) => Err(e),
         };
-        let frame = self.frames.pop().unwrap();
+        let mut frame = self.frames.pop().unwrap();
         self.depth -= 1;
+        for (n, from) in borrowed {
+            let Some(v) = frame.vars.remove(n) else { continue };
+            match from {
+                Lender::Frame(k) => self.frames[k].vars.insert(n.clone(), v),
+                Lender::Scope(s) => s.vars.borrow_mut().insert(n.clone(), v),
+            };
+        }
         if let Err(e) = r {
             for v in frame.vars.values() {
                 crate::builtins_validate::run_cleanup(self, v);
@@ -3339,12 +3402,23 @@ If you want to design a new filter with different specifications, use the design
             }
         }
         out.truncate(want);
+        // A handle to one of its nested functions keeps the variables they share.
+        if let Some(s) = frame.scope.filter(|s| !f.nested.is_empty() && Rc::strong_count(s) > 1) {
+            let kept = crate::scope::lent_names(f).into_iter().filter_map(|n| frame.vars.remove_entry(n)).collect::<Vec<_>>();
+            s.vars.borrow_mut().extend(kept);
+        }
         // onCleanup objects that were not returned run their task as the workspace ends.
         for v in frame.vars.values() {
             crate::builtins_validate::run_cleanup(self, v);
         }
         Ok(out)
     }
+}
+
+/// Where a variable that a nested function shares was taken from.
+enum Lender {
+    Frame(usize),
+    Scope(Rc<Scope>),
 }
 
 /// Applies common assignment forms directly to the stored value: `x(i) = v` on numeric
@@ -3519,7 +3593,7 @@ impl Interpreter {
             if !seen.insert((n.clone(), nfile)) {
                 continue;
             }
-            if let Some(c) = self.jit_callee(&n, nfile) {
+            if let Some(c) = self.jit_callee(&n, nfile).filter(|c| !matches!(c, Callee::User(f) if f.shares_variables())) {
                 if let Callee::User(f) = &c {
                     sig.push_str(&format!("{n}@{:p};", Rc::as_ptr(f)));
                     let mut inner = Vec::new();
@@ -3673,7 +3747,7 @@ impl Interpreter {
 
     fn try_jit_call(&mut self, f: &Rc<Function>, args: &[Value]) -> R<Option<Value>> {
         use crate::jit::{self as j, Ctx, Runtime, VarType};
-        if !self.jit_enabled || args.len() != f.params.len() || f.outputs.len() != 1 {
+        if !self.jit_enabled || args.len() != f.params.len() || f.outputs.len() != 1 || f.shares_variables() {
             return Ok(None);
         }
         let mut xs = Vec::with_capacity(args.len());
@@ -3735,7 +3809,8 @@ impl Interpreter {
     /// Runs a loop statement as native code when it compiles. Returns false to interpret.
     fn try_jit(&mut self, s: &Stmt) -> R<bool> {
         use crate::jit::{self as j, Ctx, Runtime, ScalarHome, Slot, Storage};
-        if !self.jit_enabled {
+        // (The compiler does not know about variables shared with nested functions.)
+        if !self.jit_enabled || self.frame().scope.is_some() {
             return Ok(false);
         }
         let key = s as *const Stmt as usize;

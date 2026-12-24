@@ -3,6 +3,7 @@ use std::rc::Rc;
 use crate::ast::{AnonFn, Function};
 use crate::error::{rt, LangError};
 use crate::nd::{self, Dims};
+use crate::scope::Scope;
 
 pub use crate::class::Object;
 pub use crate::sym::SymArray;
@@ -579,18 +580,21 @@ impl StructArray {
 #[derive(Debug, Clone)]
 pub enum FuncValue {
     Named(String),
-    /// A function that only the code of its file can call: a local function.
-    Bound(Rc<Function>),
-    /// `file` is the one it was written in: its body calls the functions seen there.
-    Anon { f: Rc<AnonFn>, captured: Rc<Vec<(String, Value)>>, file: usize },
+    /// A function that only the code of its file can call: a local, private or nested function.
+    /// `scope` is the call that a nested function shares variables with.
+    Bound { f: Rc<Function>, scope: Option<Rc<Scope>> },
+    /// `file` and `scope` are where it was created: its body calls the functions seen there.
+    Anon { f: Rc<AnonFn>, captured: Rc<Vec<(String, Value)>>, file: usize, scope: Option<Rc<Scope>> },
 }
 
 impl FuncValue {
-    /// The function's name; None for an anonymous function.
+    /// The function's name, with the function a nested one is in (`parent/nested`); None for
+    /// an anonymous function.
     pub fn name(&self) -> Option<String> {
         match self {
             FuncValue::Named(n) => Some(n.clone()),
-            FuncValue::Bound(f) => Some(f.name.clone()),
+            FuncValue::Bound { f, scope: None } => Some(f.name.clone()),
+            FuncValue::Bound { f, scope: Some(s) } => Some(format!("{}/{}", s.func.name, f.name)),
             FuncValue::Anon { .. } => None,
         }
     }
@@ -600,7 +604,9 @@ impl PartialEq for FuncValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (FuncValue::Named(a), FuncValue::Named(b)) => a == b,
-            (FuncValue::Bound(a), FuncValue::Bound(b)) => Rc::ptr_eq(a, b),
+            (FuncValue::Bound { f: a, scope: s }, FuncValue::Bound { f: b, scope: t }) => {
+                Rc::ptr_eq(a, b) && s.as_ref().map(Rc::as_ptr) == t.as_ref().map(Rc::as_ptr)
+            }
             (FuncValue::Anon { f: a, .. }, FuncValue::Anon { f: b, .. }) => Rc::ptr_eq(a, b),
             _ => false,
         }

@@ -155,6 +155,19 @@ pub struct Function {
     pub args: Vec<ArgDecl>,
     /// The file the function was loaded from (0: none), which scopes its local functions.
     pub file: usize,
+    /// The functions nested in it.
+    pub nested: Vec<Rc<Function>>,
+    /// For a nested function: the variables it uses that belong to a function around it, and
+    /// how many levels out that one is (1: the function it is nested in).
+    pub outer_vars: Vec<(String, usize)>,
+}
+
+impl Function {
+    /// Whether its variables can be shared with another function: it is nested, or has nested
+    /// functions.
+    pub fn shares_variables(&self) -> bool {
+        !self.nested.is_empty() || !self.outer_vars.is_empty()
+    }
 }
 
 /// One line of an `arguments` block: `name(.field) (dims) class {validators} = default`.

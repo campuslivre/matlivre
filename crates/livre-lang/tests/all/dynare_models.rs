@@ -211,6 +211,30 @@ fn private_folders_serve_only_the_functions_next_to_them() {
 }
 
 #[test]
+fn nested_functions_share_the_variables_of_the_functions_around_them() {
+    let files = [
+        ("nest.m", "function nest()\nx = 5; y = 7; k = 0;\nr = own(3); disp([r x y k])\nbump; bump; disp(k)\n\
+            h = @addk; k = 100; disp([h(1) k])\ndisp(arrayfun(@(z) addk(z), 1:3)), disp(k)\nouter; disp([k x])\n\
+            made = 0; make; disp(made)\ndisp(fact(5))\nfor j = 1:3, bump; end, disp(k)\n\
+            \x20 function y = own(x)\n  x = x + 1; y = 2*x;\n  end\n\
+            \x20 function bump\n  k = k + 1;\n  end\n\
+            \x20 function s = addk(q)\n  k = k + 1; s = q + k;\n  end\n\
+            \x20 function outer\n  m = 3; inner; disp(m)\n    function inner\n    m = 2*m; k = k + m; x = 99;\n    end\n  end\n\
+            \x20 function make\n  made = 42;\n  end\n\
+            \x20 function r = fact(n)\n  if n <= 1, r = 1; else, r = n*fact(n - 1); end\n  end\nend\n"),
+        ("counter.m", "function [step, value] = counter(c)\nstep = @up; value = @() c;\n  function r = up()\n  c = c + 1; r = c;\n  end\nend\n"),
+        ("fails.m", "function r = fails()\nn = 1;\ntry, bad, catch e, r = sprintf('%d %s', n, e.message); end\n  function bad\n  n = n + 1; error('stop');\n  end\nend\n"),
+        ("noend.m", "function r = noend()\nr = twice(4);\n\nfunction r = twice(x)\nif x > 0\n  r = 2*x;\nend\n"),
+    ];
+    let src = "nest\n[a, v] = counter(0); b = counter(10); disp([a() a() b() a() v()]), disp(func2str(a))\ndisp(fails()), disp(noend())";
+    assert_eq!(
+        run("nested", &files, src),
+        "     8     5     7     0\n     2\n   102   101\n   103   105   107\n   104\n     6\n   110    99\n    42\n   120\n   113\n\
+         \x20    1     2    11     3     0\ncounter/up\n2 stop\n     8\n"
+    );
+}
+
+#[test]
 fn a_file_with_a_syntax_error_says_so() {
     // The column is that of the token that does not fit, or of the statement without its `end`.
     let files = [

@@ -8,14 +8,50 @@ use crate::lexer::{tokenize, Kw, Tok, Token};
 
 pub fn parse(src: &str) -> Result<Program, LangError> {
     let toks = tokenize(src)?;
-    let mut p = Parser { toks, pos: 0, index_depth: 0, anon_depth: 0 };
+    let nesting = functions_end(&toks);
+    let mut p = Parser { toks, pos: 0, index_depth: 0, anon_depth: 0, nesting };
     p.program().map_err(|e| p.locate(e))
+}
+
+/// Whether the functions of a file are closed by `end`, all of them: then one that starts
+/// inside another is nested in it. (Without `end`, a function ends where the next one starts.)
+fn functions_end(toks: &[Token]) -> bool {
+    let (mut functions, mut open, mut depth) = (0, 0i64, 0i64);
+    for (k, t) in toks.iter().enumerate() {
+        match &t.tok {
+            Tok::Op("(" | "[" | "{") => depth += 1,
+            Tok::Op(")" | "]" | "}") => depth -= 1,
+            Tok::Kw(Kw::Function) => {
+                functions += 1;
+                open += 1;
+            }
+            Tok::Kw(Kw::If | Kw::For | Kw::Parfor | Kw::While | Kw::Switch | Kw::Try) => open += 1,
+            Tok::Kw(Kw::End) if depth == 0 && !matches!(toks.get(k + 1).map(|t| &t.tok), Some(Tok::Op("("))) => open -= 1,
+            Tok::Ident(n) if n == "arguments" && opens_arguments(toks, k) => open += 1,
+            _ => {}
+        }
+    }
+    functions > 1 && open == 0
+}
+
+/// Whether the word `arguments` at `k` opens a block: it is alone on its line, or followed by
+/// `(Input)`, `(Output)` or `(Repeating)`.
+fn opens_arguments(toks: &[Token], k: usize) -> bool {
+    let at = |j: usize| toks.get(j).map(|t| &t.tok);
+    if k > 0 && !matches!(at(k - 1), Some(Tok::Newline | Tok::Sep(_))) {
+        return false;
+    }
+    match at(k + 1) {
+        Some(Tok::Newline | Tok::Sep(_) | Tok::Eof) | None => true,
+        Some(Tok::Op("(")) => matches!(at(k + 2), Some(Tok::Ident(a)) if matches!(a.as_str(), "Input" | "Output" | "Repeating")),
+        _ => false,
+    }
 }
 
 /// Parses a single expression (property defaults, `str2func`).
 pub fn parse_expr(src: &str) -> Result<Expr, LangError> {
     let toks = tokenize(src)?;
-    let mut p = Parser { toks, pos: 0, index_depth: 0, anon_depth: 0 };
+    let mut p = Parser { toks, pos: 0, index_depth: 0, anon_depth: 0, nesting: false };
     let e = p.expr()?;
     p.skip_newlines();
     if !matches!(p.peek(), Tok::Eof) {
@@ -31,6 +67,8 @@ struct Parser {
     index_depth: usize,
     /// > 0 inside an anonymous function's body, where parentheses are kept as `Expr::Paren`.
     anon_depth: usize,
+    /// Whether a function that starts inside another is nested in it.
+    nesting: bool,
 }
 
 type PResult<T> = Result<T, LangError>;
@@ -118,7 +156,8 @@ impl Parser {
             match self.peek() {
                 Tok::Eof => break,
                 Tok::Kw(Kw::Function) => {
-                    let f = self.function()?;
+                    let mut f = self.function()?;
+                    crate::scope::resolve_nested(&mut f);
                     prog.functions.push(Rc::new(f));
                 }
                 Tok::Kw(Kw::End) => return Err(LangError::new("Illegal use of reserved keyword \"end\".", self.line())),
@@ -190,23 +229,21 @@ impl Parser {
             // Output declarations are parsed but not checked.
             self.arguments_block(&mut args)?;
         }
-        let body = self.block(&[Kw::End, Kw::Function])?;
+        let mut body = self.block(&[Kw::End, Kw::Function])?;
+        let mut nested = Vec::new();
+        while self.nesting && matches!(self.peek(), Tok::Kw(Kw::Function)) {
+            nested.push(Rc::new(self.function()?));
+            body.extend(self.block(&[Kw::End, Kw::Function])?);
+        }
         if matches!(self.peek(), Tok::Kw(Kw::End)) {
             self.bump();
         }
-        Ok(Function { name, params, outputs, body, args, file: 0 })
+        Ok(Function { name, params, outputs, body, args, file: 0, nested, outer_vars: Vec::new() })
     }
 
     /// `arguments` alone on its line, or with `(Input)`, `(Output)`, `(Repeating)`.
     fn at_arguments_block(&self) -> bool {
-        if !matches!(self.peek(), Tok::Ident(n) if n == "arguments") {
-            return false;
-        }
-        match self.peek_at(1) {
-            Tok::Newline | Tok::Sep(_) | Tok::Eof => true,
-            Tok::Op("(") => matches!(self.peek_at(2), Tok::Ident(a) if matches!(a.as_str(), "Input" | "Output" | "Repeating")),
-            _ => false,
-        }
+        matches!(self.peek(), Tok::Ident(n) if n == "arguments") && opens_arguments(&self.toks, self.pos)
     }
 
     /// Parses one `arguments ... end` block; input declarations go to `out`. Returns whether
