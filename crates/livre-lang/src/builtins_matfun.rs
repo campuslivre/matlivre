@@ -12,7 +12,7 @@ use faer::c64 as Z;
 
 use crate::builtins::{default_dim, m_arg, one, Ret};
 use crate::cplx::C;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::interp::{Interpreter, OutputKind};
 use crate::value::*;
 
@@ -2098,8 +2098,25 @@ fn qz_of(a: &M, b: &M, real: bool) -> R<(M, M, M, M)> {
                 bb.set(i, j, ZERO);
             }
         }
-        Ok((aa, bb, M::of_faer(fq.as_ref()).ct(), M::of_faer(fz.as_ref())))
+        let z = M::of_faer(fz.as_ref());
+        let q = checked_q(a, b, (&aa, &bb), M::of_faer(fq.as_ref()).ct(), &z)?;
+        Ok((aa, bb, q, z))
     }
+}
+
+/// The Q of a complex generalized Schur form. That of faer 0.24 is wrong when B has an infinite
+/// eigenvalue in some places; the unitary matrix nearest to Q*(A*Z) = AA and Q*(B*Z) = BB replaces it.
+fn checked_q(a: &M, b: &M, (aa, bb): (&M, &M), q: M, z: &M) -> R<M> {
+    let sides = [(a.mul(z), aa), (b.mul(z), bb)];
+    if sides.iter().all(|(from, to)| q.mul(from).sub(to).norm_fro() <= 1e-10 * to.norm_fro()) {
+        return Ok(q);
+    }
+    let part = |(from, to): &(M, &M)| {
+        let size = to.norm_fro().max(f64::MIN_POSITIVE);
+        to.scale(re(1.0 / size)).mul(&from.scale(re(1.0 / size)).ct())
+    };
+    let (u, _, v) = svd_of(&part(&sides[0]).add(&part(&sides[1])), false, false)?;
+    Ok(u.mul(&v.ct()))
 }
 
 /// Generalized eigenvalues along the diagonal of a (quasi-)triangular pencil.
@@ -2118,6 +2135,266 @@ fn ordeig_pencil(aa: &M, bb: &M) -> Vec<Z> {
         }
     }
     out
+}
+
+/// The eigenvectors y of an upper (quasi-)triangular pencil, (S - lambda T) y = 0, by back
+/// substitution; `lam` are its eigenvalues along the diagonal. A pivot that is 0 but for rounding
+/// is replaced, as in LAPACK, so an eigenvalue that is there twice has two vectors.
+fn triangular_vectors(s: &M, t: &M, lam: &[Z]) -> M {
+    let n = s.r;
+    let blocks = blocks_of(s);
+    let pivot = |p: Z| if cabs1(p) < EPS { re(EPS) } else { p };
+    // Both matrices get the norm 1, so that no product leaves the range of the numbers.
+    let size = |m: &M| if m.norm1() > 0.0 { m.norm1() } else { 1.0 };
+    let (size_s, size_t) = (size(s), size(t));
+    let over = |m: &M, size: f64| M::from_fn(n, n, |i, j| m.at(i, j) / size);
+    let (s, t) = (over(s, size_s), over(t, size_t));
+    let mut y = M::zeros(n, n);
+    for (b, &(k, size)) in blocks.iter().enumerate() {
+        // The eigenvalue as alpha/beta, which can be infinite.
+        let (alpha, beta) = if size == 1 { (s.at(k, k), t.at(k, k)) } else { (lam[k] / size_s * size_t, ONE) };
+        y.set(k, k, ONE);
+        let both = cabs1(alpha) + cabs1(beta);
+        if both == 0.0 {
+            continue;
+        }
+        let (alpha, beta) = (alpha / both, beta / both);
+        let at = |i: usize, j: usize| beta * s.at(i, j) - alpha * t.at(i, j);
+        if size == 2 {
+            let (low, last) = (at(k + 1, k), at(k + 1, k + 1));
+            if cabs1(low) >= cabs1(last) {
+                y.set(k + 1, k, ONE);
+                y.set(k, k, dv(-last, low));
+            } else {
+                y.set(k + 1, k, dv(-at(k, k), at(k, k + 1)));
+            }
+        }
+        for &(i, height) in blocks[..b].iter().rev() {
+            let rhs = |row: usize| -(i + height..k + size).fold(ZERO, |sum, j| sum + at(row, j) * y.at(j, k));
+            if height == 1 {
+                y.set(i, k, dv(rhs(i), pivot(at(i, i))));
+            } else {
+                // Elimination from the largest entry. When the block is singular the first equation
+                // still holds.
+                let entry = |k: usize| cabs1(at(i + k / 2, i + k % 2));
+                let most = (1..4).fold(0, |m, k| if entry(k) > entry(m) { k } else { m });
+                let (row, col) = (i + most / 2, i + most % 2);
+                let (row2, col2) = (2 * i + 1 - row, 2 * i + 1 - col);
+                let first = pivot(at(row, col));
+                let (r1, r2) = (rhs(row), rhs(row2));
+                let f = dv(at(row2, col), first);
+                let second = dv(r2 - f * r1, pivot(at(row2, col2) - f * at(row, col2)));
+                y.set(col2, k, second);
+                y.set(col, k, dv(r1 - at(row, col2) * second, first));
+            }
+            // A vector that grows a lot at every step must not overflow.
+            let most = (i..k + size).map(|j| cabs1(y.at(j, k))).fold(0.0, f64::max);
+            if most > 1e100 {
+                (i..k + size).for_each(|j| *y.rf(j, k) /= most);
+            }
+        }
+        if size == 2 {
+            for i in 0..n {
+                y.set(i, k + 1, y.at(i, k).conj());
+            }
+        }
+    }
+    y
+}
+
+/// The left eigenvectors of the same pencil. They are the right ones of the conjugate transposes,
+/// which are upper triangular when the rows and the columns are reversed.
+fn left_triangular_vectors(s: &M, t: &M, lam: &[Z]) -> M {
+    let n = s.r;
+    let flipped = |m: &M| M::from_fn(n, n, |i, j| m.at(n - 1 - j, n - 1 - i).conj());
+    // Reversing a pair of conjugates and conjugating it gives the same pair.
+    let y = triangular_vectors(&flipped(s), &flipped(t), &lam.iter().rev().map(|l| l.conj()).collect::<Vec<_>>());
+    // The first vector of a pair is again the one of the eigenvalue with the positive imaginary part.
+    M::from_fn(n, n, |i, j| y.at(n - 1 - i, n - 1 - j))
+}
+
+/// The eigenvalues of the pencil (A, B) in the order of LAPACK, with the right and the left
+/// eigenvectors that are asked for. The largest |re| + |im| of each vector is 1.
+fn eig_qz(a: &M, b: &M, [right, left]: [bool; 2]) -> R<(Vec<Z>, Option<M>, Option<M>)> {
+    let n = a.r;
+    let real = a.is_real() && b.is_real();
+    let (aa, bb, q, z) = qz_of(a, b, real)?;
+    let lam = ordeig_pencil(&aa, &bb);
+    let scaled = |mut v: M| {
+        for j in 0..n {
+            let most = (0..n).map(|i| cabs1(v.at(i, j))).fold(0.0, nanmax);
+            (0..n).for_each(|i| *v.rf(i, j) /= most);
+        }
+        v
+    };
+    let v = right.then(|| scaled(z.mul(&triangular_vectors(&aa, &bb, &lam))));
+    let w = left.then(|| scaled(q.ct().mul(&left_triangular_vectors(&aa, &bb, &lam))));
+    Ok((lam, v, w))
+}
+
+/// The eigenvalues of the pencil (A, B) of a Hermitian and a positive definite matrix, ascending,
+/// and the eigenvectors, with V'*B*V = I. `None` when the matrices are not so.
+fn eig_definite(a: &M, b: &M) -> R<Option<(Vec<Z>, M)>> {
+    if !is_herm(a) || !is_herm(b) {
+        return Ok(None);
+    }
+    let Ok(r) = chol_upper(b) else { return Ok(None) };
+    let half = tri_solve(&r.ct(), a, false);
+    let c = tri_solve(&r.ct(), &half.ct(), false);
+    // Exactly Hermitian, which rounding can spoil.
+    let c = c.add(&c.ct()).scale(re(0.5));
+    let (vals, u) = eig_herm(&c)?;
+    Ok(Some((vals.into_iter().map(re).collect(), tri_solve(&r, &u, true))))
+}
+
+/// The eigenvalues of a matrix and its right and left eigenvectors, of norm 1, in the order in
+/// which `eig_general` finds them.
+fn eig_both_sides(a: &M) -> R<(Vec<Z>, M, M)> {
+    let n = a.r;
+    let (u, t) = schur_of(a, a.is_real(), false)?;
+    let lam = ordeig_std(&t);
+    let unit = |mut v: M| {
+        for j in 0..n {
+            let size = vnorm(&v.col(j));
+            (0..n).for_each(|i| *v.rf(i, j) /= size);
+        }
+        turned(v)
+    };
+    let v = unit(u.mul(&triangular_vectors(&t, &M::eye(n), &lam)));
+    let w = unit(u.mul(&left_triangular_vectors(&t, &M::eye(n), &lam)));
+    let mut free: Vec<usize> = (0..n).collect();
+    let nearest = |l: &Z| {
+        let at = (0..free.len()).min_by(|&i, &j| abs(lam[free[i]] - l).total_cmp(&abs(lam[free[j]] - l))).unwrap_or(0);
+        free.remove(at)
+    };
+    let order: Vec<usize> = eig_general(a)?.0.iter().map(nearest).collect();
+    Ok((order.iter().map(|&i| lam[i]).collect(), v.cols(&order), w.cols(&order)))
+}
+
+/// What the text arguments of `eig` ask for.
+#[derive(Default)]
+struct EigOptions {
+    /// The eigenvalues as a column or as a matrix.
+    matrix: Option<bool>,
+    /// "qz" and "chol", or "balance" and "nobalance".
+    algorithm: Option<String>,
+}
+
+impl EigOptions {
+    fn of(given: &[Value], generalized: bool) -> R<EigOptions> {
+        let (kind, names, id) = if generalized { ("generalized", ["qz", "chol"], "Generalized") } else { ("standard", ["balance", "nobalance"], "Standard") };
+        let mut o = EigOptions::default();
+        for v in given {
+            let repeated = match opt_text(Some(v)).as_deref() {
+                Some(t @ ("vector" | "matrix")) => o.matrix.replace(t == "matrix").is_some(),
+                Some(t) if names.contains(&t) => o.algorithm.replace(t.to_string()).is_some(),
+                _ => {
+                    let [a, b] = names;
+                    return rt_id(&format!("MATLAB:eig:unknownArgument{id}"), format!("For {kind} eigenproblem, option must be \"vector\", \"matrix\", \"{a}\", or \"{b}\"."));
+                }
+            };
+            if repeated {
+                let [a, b] = names;
+                return rt_id(
+                    &format!("MATLAB:eig:unknownArgumentCombination{id}"),
+                    format!("Invalid option combination. Each option (\"vector\"/\"matrix\" and \"{a}\"/\"{b}\") can be specified only once."),
+                );
+            }
+        }
+        Ok(o)
+    }
+}
+
+/// `eig(A)` and `eig(A, B)`, with their options.
+pub(crate) fn eig(a: &[Value], nargout: usize) -> Ret {
+    let Some(first) = a.first() else { return rt_id("MATLAB:minrhs", "Not enough input arguments.") };
+    if a.len() > 4 {
+        return rt_id("MATLAB:maxrhs", "Too many input arguments.");
+    }
+    if nargout > 3 {
+        return rt_id("MATLAB:maxlhs", "Too many output arguments.");
+    }
+    let is_array = |v: &&Value| matches!(v, Value::Num(m) if m.kind != Kind::Char);
+    let second = a.get(1).filter(is_array);
+    let given: Vec<&Value> = std::iter::once(first).chain(second).collect();
+    let mut m = Vec::new();
+    for v in &given {
+        match v {
+            Value::Num(x) if matches!(x.kind, Kind::Double | Kind::Single) => m.push(x),
+            _ if second.is_some() => return rt_id("MATLAB:eig:inputTypeGeneralized", "Invalid data type. Input matrices must be double or single."),
+            _ => return rt_id("MATLAB:eig:inputType", "Invalid data type. Input matrix must be double or single."),
+        }
+    }
+    if second.is_some() && m.iter().any(|x| x.sparse) {
+        return rt_id("MATLAB:eig:useEigsForSparseGeneralized", "Sparse matrices not supported for generalized eigenproblem. Use eigs to compute a subset of eigenvectors and eigenvalues of a sparse eigenproblem.");
+    }
+    if m.iter().any(|x| !x.is_2d()) {
+        return rt_id("MATLAB:eig:inputMustBe2DStandard", "Input array must be 2-dimensional. Use PAGEEIG to calculate eigenvalues and eigenvectors of each page of an N-D array.");
+    }
+    if m.iter().any(|x| x.rows() != x.cols()) {
+        return if second.is_some() { rt_id("MATLAB:eig:inputMustBeSquareGeneralized", "Input matrices must be square.") } else { rt_id("MATLAB:eig:inputMustBeSquareStandard", "Input matrix must be square.") };
+    }
+    if m.iter().any(|x| x.rows() != m[0].rows()) {
+        return rt_id("MATLAB:eig:inputMustBeSameSizeGeneralized", "For generalized eigenproblem, input matrices must be the same size.");
+    }
+    let options = EigOptions::of(&a[given.len()..], second.is_some())?;
+    let as_matrix = options.matrix.unwrap_or(nargout > 1);
+    let n = m[0].rows();
+    let mut out = if m.iter().any(|x| !x.data.iter().all(|v| v.is_finite()) || (0..x.numel()).any(|i| !x.im_at(i).is_finite())) {
+        // The eigenvalues of a matrix with NaN or Inf are not known.
+        let unknown = M::from_fn(n, n, |_, _| re(f64::NAN));
+        let values = vec![re(f64::NAN); n];
+        vec![unknown.val(false), if as_matrix { M::diag(&values).val(false) } else { zcol(&values, false) }, unknown.val(false)]
+    } else if let [a, b] = m[..] {
+        let (a, b) = (M::of(a), M::of(b));
+        let definite = if options.algorithm.as_deref() == Some("qz") { None } else { eig_definite(&a, &b)? };
+        let (lam, v, w) = match definite {
+            Some((lam, v)) => (lam, Some(v.clone()), Some(v)),
+            None => eig_qz(&a, &b, [nargout > 1, nargout > 2])?,
+        };
+        let values = if as_matrix { M::diag(&lam) } else { M::col_vec(&lam) };
+        vec![v.unwrap_or_else(|| M::zeros(0, 0)).auto(), values.auto(), w.unwrap_or_else(|| M::zeros(0, 0)).auto()]
+    } else {
+        eig_standard(m[0], nargout, as_matrix)?
+    };
+    if m.iter().any(|x| x.kind == Kind::Single) {
+        out = out.into_iter().map(|v| if let Value::Num(x) = v { Value::Num(x.cast_to(Kind::Single)) } else { v }).collect();
+    }
+    if nargout < 2 {
+        return one(out.swap_remove(1));
+    }
+    out.truncate(nargout);
+    vals(out)
+}
+
+/// The eigenvectors, the eigenvalues and the left eigenvectors of a finite matrix. Without outputs
+/// for the vectors they are empty.
+fn eig_standard(a: &Matrix, nargout: usize, as_matrix: bool) -> R<Vec<Value>> {
+    let n = a.rows();
+    let none = || Value::Num(Matrix::zeros(0, 0));
+    let symmetric = !a.is_complex() && (0..n).all(|i| (0..n).all(|j| (a.get(i, j) - a.get(j, i)).abs() <= 1e-12 * (a.get(i, j).abs() + 1.0)));
+    if symmetric {
+        let (values, v) = eig_symmetric(a, nargout > 1)?;
+        let v = v.map_or_else(none, Value::Num);
+        let values: Vec<Z> = values.into_iter().map(re).collect();
+        return Ok(vec![v.clone(), if as_matrix { M::diag(&values).val(false) } else { zcol(&values, false) }, v]);
+    }
+    if nargout < 2 {
+        let values = eig_values(a)?;
+        let diagonal = |v: &Value| if let Value::Num(x) = v { M::diag(&M::of(x).d).val(x.is_complex()) } else { none() };
+        return Ok(vec![none(), if as_matrix { diagonal(&values) } else { values }, none()]);
+    }
+    if nargout > 2 {
+        // Both sides come from the same Schur form: two of them give multiple eigenvalues that differ.
+        let (lam, v, w) = eig_both_sides(&M::of(a))?;
+        let cplx = a.is_complex() || !(v.is_real() && w.is_real());
+        return Ok(vec![v.val(cplx), if as_matrix { M::diag(&lam).val(cplx) } else { zcol(&lam, cplx) }, w.val(cplx)]);
+    }
+    let (v, d) = eig_vd(a)?;
+    let Value::Num(x) = &d else { return Ok(vec![v, d, none()]) };
+    let lam: Vec<Z> = { let d = M::of(x); (0..n).map(|i| d.at(i, i)).collect() };
+    let values = if as_matrix { d.clone() } else { zcol(&lam, x.is_complex()) };
+    Ok(vec![v, values, none()])
 }
 
 // ---- matrix functions --------------------------------------------------------------------
@@ -2145,7 +2422,8 @@ fn expm_real(a: &Matrix) -> Option<Matrix> {
         }
         Matrix::new(n, n, data)
     };
-    let pade = |a: &Matrix, m: usize| -> Option<Matrix> {
+    // `powers` are the second, the fourth and the sixth one, when they are known.
+    let pade = |a: &Matrix, m: usize, powers: Option<[Matrix; 3]>| -> Option<Matrix> {
         let b: &[f64] = match m {
             3 => &[120.0, 60.0, 12.0, 1.0],
             5 => &[30240.0, 15120.0, 3360.0, 420.0, 30.0, 1.0],
@@ -2168,11 +2446,8 @@ fn expm_real(a: &Matrix) -> Option<Matrix> {
                 1.0,
             ],
         };
-        let a2 = mm(a, a)?;
         let (u, v);
-        if m == 13 {
-            let a4 = mm(&a2, &a2)?;
-            let a6 = mm(&a4, &a2)?;
+        if let Some([a2, a4, a6]) = powers {
             let lin1 = comb(&[(b[13], &a6), (b[11], &a4), (b[9], &a2)], 0.0);
             let lin2 = comb(&[(b[12], &a6), (b[10], &a4), (b[8], &a2)], 0.0);
             let p1 = mm(&a6, &lin1)?;
@@ -2181,6 +2456,7 @@ fn expm_real(a: &Matrix) -> Option<Matrix> {
             let p2 = mm(&a6, &lin2)?;
             v = comb(&[(1.0, &p2), (b[6], &a6), (b[4], &a4), (b[2], &a2)], b[0]);
         } else {
+            let a2 = mm(a, a)?;
             let mut eye = vec![0.0; n * n];
             for i in 0..n {
                 eye[i * n + i] = 1.0;
@@ -2202,23 +2478,68 @@ fn expm_real(a: &Matrix) -> Option<Matrix> {
         }
         Some(x)
     };
+    // The solve leaves rounding errors where a triangular matrix has zeros.
+    let zeros = |x: &mut Matrix| {
+        let zero = |keep: fn(usize, usize) -> bool| (0..n * n).all(|k| keep(k % n, k / n) || a.data[k] == 0.0);
+        for keep in [|i, j| i >= j, |i, j| i <= j] as [fn(usize, usize) -> bool; 2] {
+            if zero(keep) {
+                (0..n * n).filter(|k| !keep(k % n, k / n)).for_each(|k| x.data[k] = 0.0);
+            }
+        }
+    };
     const THETA: [(usize, f64); 4] = [(3, 1.495585217958292e-2), (5, 2.53939833006323e-1), (7, 9.504178996162932e-1), (9, 2.097847961257068)];
-    let nrm = (0..n).map(|j| a.data[j * n..(j + 1) * n].iter().map(|v| v.abs()).sum::<f64>()).fold(0.0, f64::max);
+    let norm = |a: &Matrix| a.data.chunks(n).map(|c| c.iter().map(|v| v.abs()).sum::<f64>()).fold(0.0, f64::max);
+    let nrm = norm(a);
     if !nrm.is_finite() {
         return None;
     }
     for (m, th) in THETA {
         if nrm <= th {
-            return pade(a, m);
+            let mut x = pade(a, m, None)?;
+            zeros(&mut x);
+            return Some(x);
         }
     }
-    let s = ((nrm / 5.371920351148152).log2().ceil()).max(0.0) as i32;
-    let scaled = comb(&[(2f64.powi(-s), a)], 0.0);
-    let mut x = pade(&scaled, 13)?;
+    let a2 = mm(a, a)?;
+    let a4 = mm(&a2, &a2)?;
+    let a6 = mm(&a4, &a2)?;
+    let sizes: Vec<f64> = a.data.iter().map(|v| v.abs()).collect();
+    let s = squarings(&sizes, nrm, norm(&a4), norm(&a6))?;
+    let scaled = |a: &Matrix, power: i32| comb(&[(2f64.powi(-s * power), a)], 0.0);
+    let mut x = pade(&scaled(a, 1), 13, Some([scaled(&a2, 2), scaled(&a4, 4), scaled(&a6, 6)]))?;
+    zeros(&mut x);
     for _ in 0..s {
         x = mm(&x, &x)?;
     }
     Some(x)
+}
+
+/// How many times to halve a matrix before the Pade approximant of degree 13 (Al-Mohy and Higham,
+/// 2009), from the absolute values of its entries, its 1-norm and the norms of its fourth and sixth
+/// powers. The norm alone asks for too many when a few entries are much larger than the
+/// eigenvalues, and the squarings that undo them lose the small results. `None` when a power
+/// overflows.
+fn squarings(sizes: &[f64], norm: f64, fourth: f64, sixth: f64) -> Option<i32> {
+    const THETA: f64 = 5.371920351148152;
+    // The leading coefficient of the backward error, in units of the rounding error.
+    const ERROR: f64 = 8.829_961_602_018_678e-36 / (f64::EPSILON / 2.0);
+    let growth = fourth.powf(0.25).max(sixth.powf(1.0 / 6.0));
+    // The norm of the 27th power of the absolute values, by rows, over the norm of the matrix.
+    let n = (sizes.len() as f64).sqrt() as usize;
+    let mut row = vec![1.0; n];
+    let mut log = -norm.log2();
+    for _ in 0..27 {
+        row = sizes.chunks(n).map(|c| c.iter().zip(&row).map(|(a, r)| a * r).sum()).collect();
+        let most = row.iter().copied().fold(0.0, nanmax);
+        if most == 0.0 {
+            log = f64::NEG_INFINITY;
+            break;
+        }
+        row.iter_mut().for_each(|r| *r /= most);
+        log += most.log2();
+    }
+    let s = (growth / THETA).log2().ceil().max(((log + ERROR.log2()) / 26.0).ceil()).max(0.0);
+    (growth.is_finite() && !log.is_nan() && s.is_finite()).then_some(s as i32)
 }
 
 fn expm_of(a: &M) -> M {
@@ -2226,19 +2547,41 @@ fn expm_of(a: &M) -> M {
     let nrm = a.norm1();
     for (m, th) in THETA {
         if nrm <= th {
-            return pade_exp(a, m);
+            return pade_exp(a, m, None);
         }
     }
-    let s = ((nrm / 5.371920351148152).log2().ceil()).max(0.0) as i32;
-    let a = a.scale(re(2f64.powi(-s)));
-    let mut x = pade_exp(&a, 13);
-    for _ in 0..s {
-        x = x.mul(&x);
+    let a2 = a.mul(a);
+    let a4 = a2.mul(&a2);
+    let a6 = a4.mul(&a2);
+    let sizes: Vec<f64> = a.d.iter().map(|z| abs(*z)).collect();
+    let squared = |mut x: M, s: i32| {
+        for _ in 0..s {
+            x = x.mul(&x);
+        }
+        x
+    };
+    if let Some(s) = squarings(&sizes, nrm, a4.norm1(), a6.norm1()) {
+        let scaled = |a: &M, power: i32| a.scale(re(2f64.powi(-s * power)));
+        let x = squared(pade_exp(&scaled(a, 1), 13, Some([scaled(&a2, 2), scaled(&a4, 4), scaled(&a6, 6)])), s);
+        if !x.has_nonfinite() || !nrm.is_finite() {
+            return x;
+        }
     }
-    x
+    if !nrm.is_finite() {
+        return M::from_fn(a.r, a.r, |_, _| re(f64::NAN));
+    }
+    // The powers overflow: those of the halved matrix do not, with the halvings that its norm asks for.
+    let s = (nrm / 5.371920351148152).log2().ceil().max(0.0) as i32;
+    let a = a.scale(re(2f64.powi(-s)));
+    let a2 = a.mul(&a);
+    let a4 = a2.mul(&a2);
+    let a6 = a4.mul(&a2);
+    squared(pade_exp(&a, 13, Some([a2, a4, a6])), s)
 }
 
-fn pade_exp(a: &M, m: usize) -> M {
+/// The Pade approximant of degree `m`. `powers` are the second, the fourth and the sixth one, when
+/// they are known.
+fn pade_exp(a: &M, m: usize, powers: Option<[M; 3]>) -> M {
     let n = a.r;
     let b: &[f64] = match m {
         3 => &[120.0, 60.0, 12.0, 1.0],
@@ -2263,16 +2606,14 @@ fn pade_exp(a: &M, m: usize) -> M {
         ],
     };
     let id = M::eye(n);
-    let a2 = a.mul(a);
     let (u, v);
-    if m == 13 {
-        let a4 = a2.mul(&a2);
-        let a6 = a4.mul(&a2);
+    if let Some([a2, a4, a6]) = powers {
         let lin = |c: [f64; 3]| a6.scale(re(c[0])).add(&a4.scale(re(c[1]))).add(&a2.scale(re(c[2])));
         let u_in = a6.mul(&lin([b[13], b[11], b[9]])).add(&a6.scale(re(b[7]))).add(&a4.scale(re(b[5]))).add(&a2.scale(re(b[3]))).add(&id.scale(re(b[1])));
         u = a.mul(&u_in);
         v = a6.mul(&lin([b[12], b[10], b[8]])).add(&a6.scale(re(b[6]))).add(&a4.scale(re(b[4]))).add(&a2.scale(re(b[2]))).add(&id.scale(re(b[0])));
     } else {
+        let a2 = a.mul(a);
         let mut powers = vec![id.clone(), a2.clone()];
         while powers.len() <= m / 2 {
             let next = powers.last().unwrap().mul(&a2);
@@ -2287,7 +2628,14 @@ fn pade_exp(a: &M, m: usize) -> M {
         u = a.mul(&uu);
         v = vv;
     }
-    lu_solve(&v.sub(&u), &v.add(&u)).unwrap_or_else(|| M::from_fn(n, n, |_, _| re(f64::NAN)))
+    let x = lu_solve(&v.sub(&u), &v.add(&u)).unwrap_or_else(|| M::from_fn(n, n, |_, _| re(f64::NAN)));
+    // The solve leaves rounding errors where a triangular matrix has zeros.
+    match (*a == a.triu(0), *a == a.tril(0)) {
+        (true, true) => x.triu(0).tril(0),
+        (true, false) => x.triu(0),
+        (false, true) => x.tril(0),
+        _ => x,
+    }
 }
 
 /// Quotient that gives MATLAB's Inf/NaN for a zero divisor.
@@ -2979,6 +3327,12 @@ fn balance_of(a: &M, permute: bool) -> (M, M) {
         }
     }
     (t, b)
+}
+
+/// The finite generalized eigenvalues of a square pencil, A*v = e*B*v.
+pub(crate) fn eig_pencil(a: &Matrix, b: &Matrix) -> R<Vec<C>> {
+    let (aa, bb, _, _) = qz_of(&M::of(a), &M::of(b), !a.is_complex() && !b.is_complex())?;
+    Ok(ordeig_pencil(&aa, &bb).into_iter().map(|e| C::new(e.re, e.im)).filter(|e| e.re.is_finite() && e.im.is_finite()).collect())
 }
 
 /// Givens-based rank-one update of a full QR factorization: Q1*R1 = Q*R + u*v'.
@@ -4357,13 +4711,20 @@ fn cholupdate(a: &[Value], nargout: usize) -> Ret {
 
 // ---- operator support ---------------------------------------------------------------------
 
-/// `[V,D] = eig(A)` for a general square matrix: unit-norm eigenvectors, each complex one
-/// turned so that its largest component is real, as LAPACK returns them.
+/// `[V,D] = eig(A)` for a general square matrix, with unit-norm eigenvectors.
 pub(crate) fn eig_vd(a: &Matrix) -> R<(Value, Value)> {
     let m = M::of(a);
-    let (e, mut v) = eig_general(&m)?;
-    let n = m.r;
-    for j in 0..n {
+    let (e, v) = eig_general(&m)?;
+    let v = turned(v);
+    let cplx = a.is_complex() || e.iter().any(|z| z.im != 0.0) || !v.is_real();
+    Ok((v.val(cplx), M::diag(&e).val(cplx)))
+}
+
+/// Eigenvectors, each complex one turned so that its largest component is real, as LAPACK returns
+/// them.
+fn turned(mut v: M) -> M {
+    let n = v.r;
+    for j in 0..v.c {
         if (0..n).all(|i| v.at(i, j).im == 0.0) {
             continue;
         }
@@ -4380,8 +4741,7 @@ pub(crate) fn eig_vd(a: &Matrix) -> R<(Value, Value)> {
         }
         v.set(k, j, re(abs(p)));
     }
-    let cplx = a.is_complex() || e.iter().any(|z| z.im != 0.0) || !v.is_real();
-    Ok((v.val(cplx), M::diag(&e).val(cplx)))
+    v
 }
 
 /// `A ^ p` for a square matrix and a non-integer scalar: V * D.^p / V.

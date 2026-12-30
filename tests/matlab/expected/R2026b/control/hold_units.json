@@ -1,0 +1,20 @@
+{
+  "header": {
+    "release": "2026b",
+    "version": "26.2.0.3468271 (R2026b) Update 2",
+    "computer": "GLNXA64",
+    "recorded": "2026-12-29"
+  },
+  "log": "step in seconds, then minutes: [1 60]\nstep in minutes, then seconds: [0.0167 1]\nimpulse in seconds, then minutes: [1 60]\nimpulse in seconds, then minutes, height: [1 1]\ninitial in minutes, then seconds: [0.0167 1]\nlsim in seconds, then minutes: [0 0 1 60]\nbode in seconds, then minutes: [0.000895 0.0171 0.0537 1.02]\n",
+  "error": {
+    "identifier": "",
+    "message": ""
+  },
+  "lastwarn": {
+    "message": "",
+    "identifier": ""
+  },
+  "variables": {},
+  "figures": [],
+  "nfigures": 0
+}

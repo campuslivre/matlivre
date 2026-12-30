@@ -156,3 +156,21 @@ fn one_argument_builtins_accept_integers_and_func2str_is_bare() {
     assert_eq!(it.get_var("s").unwrap().text().unwrap(), "sin");
     assert_eq!(it.get_var("t").unwrap().text().unwrap(), "@(x)x+1");
 }
+
+/// Poles and responses recorded from MATLAB R2026b after `round(x,6,'significant')`.
+#[test]
+fn round_to_significant_digits() {
+    let (it, errors) = run(
+        "p = round([-7.2576434; 174.28940686; 0.013111793; 1234567.8; 0; Inf], 6, 'significant');\n\
+         z = round(-0.728082123068+1.89481074i, 6, 'significant');\n\
+         d = round(-0.728082123068+1.89481074i, 2);\n\
+         e = round(174.28940686, 2, 'decimals');\n\
+         s = class(round(single(pi), 3, 'significant'));\n",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    check(&it, "p", &real(&[-7.25764, 174.289, 0.0131118, 1234570.0, 0.0, f64::INFINITY]));
+    check(&it, "z", &[(-0.728082, 1.89481)]);
+    check(&it, "d", &[(-0.73, 1.89)]);
+    check(&it, "e", &real(&[174.29]));
+    assert!(matches!(it.get_var("s"), Some(Value::Num(m)) if m.data.iter().map(|&c| c as u8 as char).eq("single".chars())));
+}

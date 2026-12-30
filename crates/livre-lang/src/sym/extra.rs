@@ -1257,6 +1257,8 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> R<
             let n = s.args.len();
             one(Value::Sym(SymArray::from_dims(vec![if n == 0 { 0 } else { 1 }, n], s.args.iter().map(|v| Expr::var(v)).collect())))
         }
+        // The function of the Control System Toolbox with this name takes numbers as gains.
+        "series" if matches!(a.first(), Some(Value::Num(m)) if m.kind != crate::value::Kind::Char) => Ok(None),
         "series" => {
             let mut args = a.to_vec();
             if args.len() == 1 {

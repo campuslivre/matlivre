@@ -1549,8 +1549,17 @@ fn prop_name(it: &Interpreter, id: u64, name: &str) -> R<String> {
     canonical(class, name).ok_or_else(|| LangError::new(format!("Unrecognized property {name} for class {}.", short(class)), 0))
 }
 
-/// `h.Name` (case-sensitive, as dot access is in MATLAB).
+/// `h.Name` (case-sensitive, as dot access is in MATLAB) of one object.
 pub fn member(it: &mut Interpreter, v: &Value, name: &str) -> R<Value> {
+    let mut out = members(it, v, name)?;
+    if out.len() > 1 {
+        return rt("Expected one output from a curly brace or dot indexing expression, but there were more.");
+    }
+    Ok(out.remove(0))
+}
+
+/// The comma-separated list `h.Name`: a value for each object, of which there is at least one.
+pub fn members(it: &mut Interpreter, v: &Value, name: &str) -> R<Vec<Value>> {
     let ids = ids_of(v).unwrap_or_default();
     let class = match v {
         Value::Object(o) => o.class.name.clone(),
@@ -1565,11 +1574,10 @@ pub fn member(it: &mut Interpreter, v: &Value, name: &str) -> R<Value> {
         }
         out.push(get_prop(it, *id, name)?);
     }
-    match out.len() {
-        1 => Ok(out.pop().unwrap()),
-        0 => rt(format!("Unrecognized method, property, or field '{name}' for class '{class}'.")),
-        _ => rt("Expected one output from a curly brace or dot indexing expression, but there were more."),
+    if out.is_empty() {
+        return rt(format!("Unrecognized method, property, or field '{name}' for class '{class}'."));
     }
+    Ok(out)
 }
 
 /// `h.Name = v`.

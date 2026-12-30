@@ -85,7 +85,7 @@ fn conv_real(a: &[f64], b: &[f64]) -> Vec<f64> {
     out
 }
 
-fn conv_c(a: &[C], b: &[C]) -> Vec<C> {
+pub(crate) fn conv_c(a: &[C], b: &[C]) -> Vec<C> {
     if a.is_empty() || b.is_empty() {
         return Vec::new();
     }

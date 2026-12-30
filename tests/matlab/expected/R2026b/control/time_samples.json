@@ -1,0 +1,20 @@
+{
+  "header": {
+    "release": "2026b",
+    "version": "26.2.0.3468271 (R2026b) Update 2",
+    "computer": "GLNXA64",
+    "recorded": "2026-12-29"
+  },
+  "log": "lags at 1 and 1.5: step 150 of 0.046052, impulse 230 of 0.046052\nlags at 1 and 3: step 219 of 0.030701, impulse 219 of 0.030701\nlags at 1 and 10: step 127 of 0.046052, impulse 725 of 0.0092103\nlags at 1 and 30: step 127 of 0.046052, impulse 2381 of 0.0030701\nlags at 1 and 100: step 127 of 0.046052, impulse 8465 of 0.00092103\n2 equal lags: step 219 of 0.046052, impulse 230 of 0.046052\n3 equal lags: step 230 of 0.046052, impulse 265 of 0.046052\n4 equal lags: step 288 of 0.046052, impulse 311 of 0.046052\n5 equal lags: step 300 of 0.046052, impulse 369 of 0.046052\ndamping 0.9: step 139 of 0.051169, impulse 162 of 0.051169\ndamping 0.7: step 139 of 0.065788, impulse 150 of 0.065788\ndamping 0.5: step 115 of 0.092103, impulse 150 of 0.092103\ndamping 0.3: step 115 of 0.15351, impulse 127 of 0.15351\ndamping 0.1: step 173 of 0.31416, impulse 173 of 0.31416\ndamping 0.03: step 587 of 0.31416, impulse 576 of 0.31416\ndamping 0.01: step 1714 of 0.31416, impulse 1691 of 0.31416\nparts 1 and -0.5: step 207 of 0.030701, impulse 196 of 0.030701\nparts 1 and -0.2: step 196 of 0.030701, impulse 230 of 0.030701\nparts 1 and 0.05: step 196 of 0.046052, impulse 185 of 0.030701\nparts 1 and 0.1: step 185 of 0.030701, impulse 196 of 0.030701\nparts 1 and 0.2: step 185 of 0.030701, impulse 173 of 0.030701\nparts 1 and 0.5: step 173 of 0.030701, impulse 173 of 0.030701\nslow tail of 0.2: step 1128 of 0.092103, impulse 323 of 0.046052\nslow tail of 0.1: step 943 of 0.092103, impulse 127 of 0.046052\nslow tail of 0.05: step 1012 of 0.046052, impulse 127 of 0.046052\nslow tail of 0.03: step 530 of 0.046052, impulse 127 of 0.046052\nslow tail of 0.01: step 369 of 0.046052, impulse 127 of 0.046052\npoles 1 and 1e-06: step 127 of 46052, impulse 63952 of 92.103\npoles 1 and 1e-09: step 127 of 4.6041e+07, impulse 63779 of 92083\npoles 1 and 1e-10: step 127 of 4.595e+08, impulse 60076 of 9.1899e+05\npoles 1 and 1e-11: step 127 of 4.5051e+09, impulse 74578 of 9.0103e+06\none zero of seven poles: step 277 of 0.011513, impulse 737 of 0.0043859\nstates: step 219 of 0.030701, impulse 219 of 0.030701\nstates as tf: step 219 of 0.030701, impulse 219 of 0.030701\ntwo channels: step 679 of 0.0092103, impulse 1484 of 0.0046052\ndiscrete pole 0.5: step 21 of 1, impulse 21 of 1\ndiscrete pole 0.9: step 58 of 1, impulse 58 of 1\ndiscrete pole 0.99: step 656 of 1, impulse 656 of 1\ndiscrete pair 0.9: step 70 of 1, impulse 70 of 1\ndiscrete pair 0.98: step 265 of 1, impulse 265 of 1\ndiscrete slow tail: step 645 of 1, impulse 35 of 1\n",
+  "error": {
+    "identifier": "",
+    "message": ""
+  },
+  "lastwarn": {
+    "message": "",
+    "identifier": ""
+  },
+  "variables": {},
+  "figures": [],
+  "nfigures": 0
+}

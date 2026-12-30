@@ -1,0 +1,20 @@
+{
+  "header": {
+    "release": "2026b",
+    "version": "26.2.0.3468271 (R2026b) Update 2",
+    "computer": "GLNXA64",
+    "recorded": "2026-12-28"
+  },
+  "log": "0.9/(z-0.99): [2.2111 63.679 3.1416 0.93859]\n1.1/(z-0.99): [1.8091 56.877 3.1416 1.1714]\n1.5/(z-0.99): [1.3267 41.333 3.1416 1.7076]\n1.9/(z-0.99): [1.0474 17.383 3.1416 2.5379]\ntwo lags: [0.014955 -59.508 0.12257 1.0516]\n0.1/(z-0.9999): [19.999 87.191 3.1416 0.10005]\nbandwidth at -39, -41 and -45 dB: [0.9287 1.198 2.2106]\nintegrator of gain 1 at 1 MHz: [2e+06 90 3.1416e+06 1.0001]\nintegrator of gain 0.1 at 1 MHz: [2e+07 90 3.1416e+06 0.1]\nintegrator of gain 0.05 at 1 MHz: [4e+07 90 3.1416e+06 0.05]\nintegrator of gain 0.01 at 1 MHz: [2e+08 90 3.1416e+06 0.01]\nthree integrators, tf: [0.26067 41.26 1.0211 2.3574]\nthree integrators, zpk: [0.26067 41.26 1.0211 2.3574]\nthree integrators, ss: [0.26067 41.26 1.0211 2.3574]\nsixth order, tf: [6.5453 171.65 0.0058396 0.00792]\nsixth order, zpk: [6.5453 171.65 0.0058396 0.00792]\nintegrator with rounding, dcgain of tf and zpk: [-1.8014e+16 Inf]\nintegrator with rounding, margin of tf: [Inf 90.296 NaN 0.71337]\nintegrator with rounding, margin of zpk: [Inf 90.296 NaN 0.71337]\nintegrator with rounding, bandwidth of tf: Inf\n[\bWarning: The \"bandwidth\" command returns NaN for models with infinite DC gain.]\b \n[\b> In <a href=\"matlab:matlab.lang.internal.introspective.errorDocCallback('DynamicSystem/bandwidth', '/MATLAB/toolbox/control/ctrlanalysis/@DynamicSystem/bandwidth.m', 21)\" style=\"font-weight:bold\">DynamicSystem/bandwidth</a> (<a href=\"matlab: opentoline('/MATLAB/toolbox/control/ctrlanalysis/@DynamicSystem/bandwidth.m',21,0)\">line 21</a>)\nIn <a href=\"matlab:matlab.lang.internal.introspective.errorDocCallback('difftest_run', '/MATLAB Drive/matlivre_testes/corner/difftest_run.m', 15)\" style=\"font-weight:bold\">difftest_run</a> (<a href=\"matlab: opentoline('/MATLAB Drive/matlivre_testes/corner/difftest_run.m',15,0)\">line 15</a>)\nIn <a href=\"matlab:matlab.lang.internal.introspective.errorDocCallback('run_corner2', '/MATLAB Drive/matlivre_testes/corner/run_corner2.m', 11)\" style=\"font-weight:bold\">run_corner2</a> (<a href=\"matlab: opentoline('/MATLAB Drive/matlivre_testes/corner/run_corner2.m',11,0)\">line 11</a>)\nIn <a href=\"matlab:matlab.lang.internal.introspective.errorDocCallback('run', '/MATLAB/toolbox/matlab/lang/run.m', 100)\" style=\"font-weight:bold\">run</a> (<a href=\"matlab: opentoline('/MATLAB/toolbox/matlab/lang/run.m',100,0)\">line 100</a>)]\b \nintegrator with rounding, bandwidth of zpk: NaN\ntriple integrator, phase of tf: [89.141 81.406 4.0563 -167.83]\ntriple integrator, phase of zpk: [-270.86 -278.59 -355.94 -527.83]\ntriple resonance, phase of tf: [5.0889e-14 -180 -180]\ntriple resonance, phase of zpk: [0 -540 -540]\nnyquist of order 20: 0 NaN\nbode of order 20 at 1e10 and 1e16: [1 1]\nbode of a discrete model at Inf: [5.9343 NaN]\nsamples from 0 dB: [Inf 90 NaN 1]\nsamples to 0 dB: [Inf 60 NaN 2]\nsamples through 0 dB: [Inf 90 NaN 2]\nesort: [2;1;NaN]\ndsort: [2;1;NaN]\n",
+  "error": {
+    "identifier": "",
+    "message": ""
+  },
+  "lastwarn": {
+    "message": "The \"bandwidth\" command returns NaN for models with infinite DC gain.",
+    "identifier": "Control:analysis:BandwidthNaN"
+  },
+  "variables": {},
+  "figures": [],
+  "nfigures": 0
+}

@@ -52,6 +52,11 @@ pub fn index(v: &Value, idx: &[IndexArg]) -> R<Value> {
         }
         return index(&Value::Num(c.to_dense()?), idx).map(crate::builtins_sparse::compress);
     }
+    if let Value::Object(o) = v {
+        if crate::control::class::is_model(o) {
+            return crate::control::channels::index(o, idx);
+        }
+    }
     let (pos, dims) = nd::index_plan(&v.dims(), idx)?;
     Ok(match v {
         Value::Num(m) => Value::Num(m.gather(&pos, dims)),
@@ -65,7 +70,7 @@ pub fn index(v: &Value, idx: &[IndexArg]) -> R<Value> {
     })
 }
 
-fn is_delete_rhs(v: &Value) -> bool {
+pub(crate) fn is_delete_rhs(v: &Value) -> bool {
     matches!(v, Value::Num(m) if m.dims == [0, 0] && m.kind != Kind::Char)
 }
 
@@ -85,6 +90,9 @@ fn empty_like(like: &Value) -> Value {
 
 /// `base(idx) = rhs` (including deletion with `[]`).
 fn assign_dense(base: Option<Value>, idx: &[IndexArg], rhs: Value) -> R<Value> {
+    if crate::control::channels::assigns_channels(base.as_ref(), &rhs) {
+        return crate::control::channels::assign(base, idx, &rhs);
+    }
     let base = match base {
         Some(b) => b,
         None => {
@@ -306,6 +314,10 @@ pub fn concat(items: Vec<Value>, dim: usize) -> R<Value> {
         let parts = items.iter().map(|v| to_str_array(v).map(|s| (s.dims, s.data))).collect::<R<Vec<_>>>()?;
         let (d, data) = nd::concat(parts, dim)?;
         return Ok(Value::Str(StrArray::from_dims(d, data)));
+    }
+    // A model next to a cell array is an error, not one more cell.
+    if crate::control::channels::any_model(&items) {
+        return crate::control::channels::concat(&items, dim);
     }
     if items.iter().any(|v| matches!(v, Value::Cell(_))) {
         let parts: Vec<(Dims, Vec<Value>)> = items

@@ -3,7 +3,7 @@
 
 use crate::builtins::{arg, m_arg, none, num2str_scalar, one, Ret};
 use crate::display::fmt_g;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::format::{process_escapes, sprintf};
 use crate::interp::Interpreter;
 use crate::nd::{self, Dims};
@@ -191,7 +191,10 @@ pub fn call(it: &mut Interpreter, name: &str, args: &[Value], nargout: usize) ->
                 return one(Value::chars(&format!("'{}'", v.text()?)));
             }
             let m = m_arg(a, 0, name)?;
-            let prec = a.get(1).map(|p| p.as_usize()).transpose()?.unwrap_or(15);
+            // mat2str(A, n, 'class'), where either can be left out.
+            let (named, digits): (Vec<&Value>, Vec<&Value>) = a[1..].iter().partition(|v| v.is_text());
+            let prec = digits.first().map(|p| p.as_usize()).transpose()?.unwrap_or(15);
+            let with_class = |s: String| if !named.is_empty() && !matches!(m.kind, Kind::Double | Kind::Logical) { format!("{}({s})", m.kind.name()) } else { s };
             let f = |i: usize| -> String {
                 if m.kind == Kind::Logical {
                     return (if m.data[i] != 0.0 { "true" } else { "false" }).into();
@@ -199,18 +202,26 @@ pub fn call(it: &mut Interpreter, name: &str, args: &[Value], nargout: usize) ->
                 let re = fmt_g(m.data[i], prec);
                 if m.is_complex() {
                     let im = m.im_at(i);
-                    format!("{re}{}{}i", if im < 0.0 { "-" } else { "+" }, fmt_g(im.abs(), prec))
+                    let sign = if im < 0.0 { "-" } else { "+" };
+                    // `NaNi` would be a name, so an imaginary part that is not finite is a product.
+                    match fmt_g(im.abs(), prec) {
+                        _ if im == 0.0 => re,
+                        size if im.is_finite() => format!("{re}{sign}{size}i"),
+                        size => format!("{re}{sign}1i*{size}"),
+                    }
                 } else {
                     re
                 }
             };
             if m.is_scalar() {
-                return one(Value::chars(&f(0)));
+                return one(Value::chars(&with_class(f(0))));
             }
             let (rows, cols) = (m.rows(), m.cols());
+            if m.is_empty() && m.kind == Kind::Double && (rows, cols) != (0, 0) {
+                return one(Value::chars(&format!("zeros({rows},{cols})")));
+            }
             let body: Vec<String> = (0..rows).map(|r| (0..cols).map(|c| f(c * rows + r)).collect::<Vec<_>>().join(" ")).collect();
-            let s = format!("[{}]", body.join(";"));
-            one(Value::chars(&if m.kind.is_int() || m.kind == Kind::Single { format!("{}({s})", m.kind.name()) } else { s }))
+            one(Value::chars(&with_class(format!("[{}]", body.join(";")))))
         }
         "str2double" => {
             let real = |t: &str| -> Option<f64> {
@@ -512,6 +523,9 @@ pub fn call(it: &mut Interpreter, name: &str, args: &[Value], nargout: usize) ->
             one(Value::chars(&s))
         }
         "append" => {
+            if a.is_empty() {
+                return rt_id("MATLAB:narginchk:notEnoughInputs", "Not enough input arguments.");
+            }
             let mut acc = arg(a, 0, name)?.clone();
             for v in &a[1..] {
                 acc = if matches!(acc, Value::Str(_)) || matches!(v, Value::Str(_)) {

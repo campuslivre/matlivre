@@ -87,6 +87,54 @@ enum Resolved {
     TableBrace(Vec<Value>),
 }
 
+/// `f` of the sub-value that `path` reaches from `v`, or `None` when there is none. Walks by
+/// reference; only object properties (behind a RefCell) are copied.
+fn value_at<T>(v: &Value, path: &[Resolved], f: impl FnOnce(&Value) -> T) -> Option<T> {
+    use crate::control::{access, channels, class};
+    let Some((p, rest)) = path.split_first() else {
+        return Some(f(v));
+    };
+    match (p, v) {
+        (Resolved::Field(name), Value::Struct(s)) if s.elems.len() == 1 => value_at(s.get(name)?, rest, f),
+        // A control model accepts abbreviated names, and does not hold all its properties.
+        (Resolved::Field(name), Value::Object(o)) if class::is_model(o) => value_at(&access::property_value(o, access::property(&o.class.name, name).ok()?), rest, f),
+        (Resolved::Field(name), Value::Object(o)) => value_at(&o.get(name)?, rest, f),
+        (Resolved::Field(name), Value::Table(t)) => value_at(t.var(name)?, rest, f),
+        (Resolved::Brace(idx), Value::Cell(c)) => match nd::index_plan(&c.dims, idx) {
+            Ok((pos, _)) if pos.len() == 1 => value_at(&c.data[pos[0]], rest, f),
+            _ => None,
+        },
+        (Resolved::Paren(idx), Value::Struct(s)) => match nd::index_plan(&s.dims, idx) {
+            Ok((pos, _)) if pos.len() == 1 => value_at(&Value::Struct(s.element(pos[0])), rest, f),
+            _ => None,
+        },
+        (Resolved::Paren(idx), Value::Object(o)) if class::is_model(o) => {
+            let part = channels::index(o, idx).ok();
+            // The assignment gives the warnings about the part, not this look at it.
+            crate::control::metadata::take_warnings();
+            value_at(&part?, rest, f)
+        }
+        _ => None,
+    }
+}
+
+/// What the subscripts of a value depend on.
+struct SubInfo {
+    /// For `end`.
+    dims: Dims,
+    /// Whether they may be names.
+    is_table: bool,
+    /// The value, when it is a control model: its subscripts may be names of channels.
+    model: Option<Object>,
+}
+
+fn sub_info(v: &Value) -> SubInfo {
+    match v {
+        Value::Object(o) if crate::control::class::is_model(o) => SubInfo { dims: crate::control::channels::size(o), is_table: false, model: Some(o.clone()) },
+        v => SubInfo { dims: v.dims(), is_table: matches!(v, Value::Table(_)) || crate::containers::is_keyed(v), model: None },
+    }
+}
+
 pub struct Interpreter {
     base: Frame,
     frames: Vec<Frame>,
@@ -970,6 +1018,10 @@ impl Interpreter {
             return Ok(());
         }
         if let Value::Object(o) = v {
+            if let Some(text) = crate::control::display::object_text(name, o, self.command_window) {
+                self.emit(OutputKind::Value { name: name.to_string(), text });
+                return Ok(());
+            }
             if let Some(t) = crate::settings::node_text(self, o) {
                 self.emit(OutputKind::Value { name: name.to_string(), text: format!("{name} = \n{t}") });
                 return Ok(());
@@ -1239,7 +1291,12 @@ impl Interpreter {
             }
         }
         let v = self.eval(iter)?;
+        // The transpose of a column of graphics objects, which stays a column here, has an object in
+        // each of its columns.
+        let is_column = matches!(&v, Value::Object(o) if matches!(o.props.borrow().first(), Some(Value::Num(m)) if m.cols() == 1));
+        let handles = crate::gfx::ids_of(&v).filter(|ids| ids.len() > 1 && is_column && matches!(iter, Expr::Unary(UnOp::CTranspose | UnOp::Transpose, _)));
         let cols = match &v {
+            _ if handles.is_some() => handles.as_ref().map_or(0, Vec::len),
             Value::Func(_) | Value::Object(_) | Value::Table(_) => 1,
             other => {
                 let (r, c) = other.dims2();
@@ -1248,6 +1305,7 @@ impl Interpreter {
         };
         for c in 0..cols {
             let item = match &v {
+                _ if handles.is_some() => crate::gfx::handles(self, &handles.iter().flatten().copied().skip(c).take(1).collect::<Vec<_>>()),
                 Value::Func(_) | Value::Object(_) | Value::Table(_) => v.clone(),
                 other => indexing::index(other, &[IndexArg::All, IndexArg::scalar(c)])?,
             };
@@ -1320,9 +1378,16 @@ impl Interpreter {
                 Accessor::Field(f) => Resolved::Field(f.clone()),
                 Accessor::DynField(e) => Resolved::Field(self.eval(e)?.text()?),
                 Accessor::Paren(args) | Accessor::Brace(args) => {
-                    let (dims, is_table) = self.sub_info(name, &resolved[..k]);
                     let paren = matches!(acc, Accessor::Paren(_));
-                    if is_table {
+                    let found = self.sub_info(name, &resolved[..k]);
+                    if found.is_none() && args.iter().any(|a| self.has_end(a)) {
+                        self.check_model_path(name, &resolved[..k])?;
+                    }
+                    let SubInfo { dims, is_table, model } = found.unwrap_or(SubInfo { dims: vec![0, 0], is_table: false, model: None });
+                    if let Some(o) = model.filter(|_| paren) {
+                        let given = self.eval_raw_args(args, &dims)?;
+                        Resolved::Paren(crate::control::channels::assigned_subscripts(&o, &given)?)
+                    } else if is_table {
                         let vals = self.eval_raw_args(args, &dims)?;
                         if paren { Resolved::TableParen(vals) } else { Resolved::TableBrace(vals) }
                     } else {
@@ -1392,15 +1457,15 @@ impl Interpreter {
     }
 
     /// The number of elements `c{idx}` names in the cell reached by `prefix`.
-    fn cs_count(&self, name: &str, prefix: &[Resolved], idx: &[IndexArg]) -> usize {
-        let (dims, _) = self.sub_info(name, prefix);
+    fn cs_count(&mut self, name: &str, prefix: &[Resolved], idx: &[IndexArg]) -> usize {
+        let dims = self.sub_info(name, prefix).map_or(vec![0, 0], |at| at.dims);
         subscript_lists(idx, &dims).iter().map(Vec::len).product()
     }
 
     /// The single-element targets a resolved target stands for: one per element of a
     /// comma-separated list (`c{1:2}`, `s.f` on a struct array, `s(2:3).f`), in column-major
     /// order, else the target itself.
-    fn cs_elements(&self, name: &str, resolved: Vec<Resolved>) -> R<Vec<Vec<Resolved>>> {
+    fn cs_elements(&mut self, name: &str, resolved: Vec<Resolved>) -> R<Vec<Vec<Resolved>>> {
         let n = resolved.len();
         // A field of a struct array inside the target (`[s.f.g]`) is rejected before the call.
         for i in 0..n.saturating_sub(1) {
@@ -1412,12 +1477,12 @@ impl Interpreter {
         // whether they are braces.
         let (at, lists, brace) = match resolved.last() {
             Some(Resolved::Brace(idx)) => {
-                let (dims, _) = self.sub_info(name, &resolved[..n - 1]);
+                let dims = self.sub_info(name, &resolved[..n - 1]).map_or(vec![0, 0], |at| at.dims);
                 (n - 1, subscript_lists(idx, &dims), true)
             }
             Some(Resolved::Field(_)) if n >= 2 && matches!(resolved[n - 2], Resolved::Paren(_)) => {
                 let Resolved::Paren(idx) = &resolved[n - 2] else { unreachable!() };
-                let (dims, _) = self.sub_info(name, &resolved[..n - 2]);
+                let dims = self.sub_info(name, &resolved[..n - 2]).map_or(vec![0, 0], |at| at.dims);
                 (n - 2, subscript_lists(idx, &dims), false)
             }
             // s.f on a struct array: s(k).f for each element.
@@ -1452,11 +1517,12 @@ impl Interpreter {
         Ok(out)
     }
 
-    /// The number of elements of the struct array reached by `path`, if it is a struct.
+    /// The number of elements of the struct array, or array of graphics objects, reached by `path`,
+    /// if it is one.
     fn sub_struct_numel(&self, name: &str, path: &[Resolved]) -> Option<usize> {
         match self.sub_ref(name, path)? {
             Value::Struct(s) => Some(s.elems.len()),
-            _ => None,
+            v => crate::gfx::ids_of(v).map(|ids| ids.len()),
         }
     }
 
@@ -1513,41 +1579,59 @@ impl Interpreter {
         }
     }
 
-    /// Dims of the sub-value reached by `path` from variable `name`, and whether it is a table.
-    fn sub_info(&self, name: &str, path: &[Resolved]) -> (Dims, bool) {
-        /// Walks by reference; only object properties (behind a RefCell) are copied.
-        fn walk(v: &Value, path: &[Resolved]) -> (Dims, bool) {
-            let Some((p, rest)) = path.split_first() else {
-                return (v.dims(), matches!(v, Value::Table(_)) || crate::containers::is_keyed(v));
+    /// `f` of the sub-value reached by `path` from variable `name`, or `None` when there is none.
+    fn at_path<T>(&self, name: &str, path: &[Resolved], f: impl FnOnce(&Value) -> T) -> Option<T> {
+        value_at(self.get_var(name)?, path, f)
+    }
+
+    /// What the subscripts of the sub-value reached by `path` from variable `name` depend on.
+    fn sub_info(&mut self, name: &str, path: &[Resolved]) -> Option<SubInfo> {
+        let handle = |v: &Value| crate::gfx::is_gfx(v).then(|| v.clone());
+        // The value of the last property of a graphics object on the path, which the object does
+        // not hold, and the rest of the path.
+        let (mut property, mut rest) = (None, path);
+        loop {
+            let from = match &property {
+                Some(v) => v,
+                None => self.get_var(name)?,
             };
-            match (p, v) {
-                (Resolved::Field(f), Value::Struct(s)) if s.elems.len() == 1 => match s.get(f) {
-                    Some(x) => walk(x, rest),
-                    None => (vec![0, 0], false),
-                },
-                (Resolved::Field(f), Value::Object(o)) => match o.get(f) {
-                    Some(x) => walk(&x, rest),
-                    None => (vec![0, 0], false),
-                },
-                (Resolved::Field(f), Value::Table(t)) => match t.var(f) {
-                    Some(x) => walk(x, rest),
-                    None => (vec![0, 0], false),
-                },
-                (Resolved::Brace(idx), Value::Cell(c)) => match nd::index_plan(&c.dims, idx) {
-                    Ok((pos, _)) if pos.len() == 1 => walk(&c.data[pos[0]], rest),
-                    _ => (vec![0, 0], false),
-                },
-                (Resolved::Paren(idx), Value::Struct(s)) => match nd::index_plan(&s.dims, idx) {
-                    Ok((pos, _)) if pos.len() == 1 => walk(&Value::Struct(s.element(pos[0])), rest),
-                    _ => (vec![0, 0], false),
-                },
-                _ => (vec![0, 0], false),
+            if let Some(found) = value_at(from, rest, sub_info) {
+                return Some(found);
             }
+            let (k, h) = (0..rest.len()).find_map(|k| Some((k, value_at(from, &rest[..k], handle)??)))?;
+            let Resolved::Field(f) = &rest[k] else { return None };
+            property = Some(crate::gfx::member(self, &h, f).ok()?);
+            rest = &rest[k + 1..];
         }
-        match self.get_var(name) {
-            Some(v) => walk(v, path),
-            None => (vec![0, 0], false),
+    }
+
+    /// Whether a subscript has an `end` that is not that of a variable inside it (`x(k(end))`).
+    fn has_end(&self, e: &Expr) -> bool {
+        match e {
+            Expr::End => true,
+            Expr::Unary(_, x) | Expr::Field(x, _) => self.has_end(x),
+            Expr::Binary(_, a, b) | Expr::DynField(a, b) => self.has_end(a) || self.has_end(b),
+            Expr::Range(a, s, b) => self.has_end(a) || self.has_end(b) || s.as_ref().is_some_and(|s| self.has_end(s)),
+            Expr::Matrix(rows) | Expr::Cell(rows) => rows.iter().flatten().any(|x| self.has_end(x)),
+            // A call, like `max(end,2)`.
+            Expr::Index(f, args) => matches!(f.as_ref(), Expr::Ident(f) if self.get_var(f).is_none()) && args.iter().any(|a| self.has_end(a)),
+            _ => false,
         }
+    }
+
+    /// The error of `end` in a part that a control model does not have (`G.UserData.x(end+1)`).
+    /// Outside models a missing part counts as empty.
+    fn check_model_path(&self, name: &str, path: &[Resolved]) -> R<()> {
+        let Some(start) = (0..path.len()).find(|&k| self.at_path(name, &path[..k], sub_info).is_some_and(|at| at.model.is_some())) else { return Ok(()) };
+        let Some(missing) = (start..path.len()).find(|&k| self.at_path(name, &path[..=k], |_| ()).is_none()) else { return Ok(()) };
+        let error = |v: &Value| match (&path[missing], v) {
+            (Resolved::Field(f), Value::Object(o)) if crate::control::class::is_model(o) => crate::control::access::property(&o.class.name, f).map(|_| ()),
+            (Resolved::Field(f), Value::Struct(_)) => rt_id("MATLAB:nonExistentField", format!("Unrecognized field name \"{f}\".")),
+            (Resolved::Field(_), v) => rt_id("MATLAB:structRefFromNonStruct", format!("Dot indexing is not supported for variables of type {}.", v.class_name())),
+            (Resolved::Paren(idx) | Resolved::Brace(idx), v) => nd::index_plan(&v.dims(), idx).map(|_| ()).map_err(|e| e.with_id("MATLAB:badsubscript")),
+            _ => Ok(()),
+        };
+        self.at_path(name, &path[..missing], error).unwrap_or(Ok(()))
     }
 
     fn apply_assign(&mut self, cur: Option<Value>, chain: &[Resolved], rhs: Value) -> R<Value> {
@@ -1589,6 +1673,14 @@ impl Interpreter {
                     if o.class.name == "matlab.io.MatFile" && f != "Properties" && o.class.prop_index(f).is_none() {
                         let new = self.apply_assign(None, rest, rhs)?;
                         return crate::io_more::matfile_assign(&o, f, new);
+                    }
+                    // A tf or a zpk accepts abbreviated names and checks the model as a whole.
+                    if crate::control::class::is_model(&o) {
+                        let f = crate::control::access::assigned_property(&o.class.name, f)?;
+                        let new = self.apply_assign(Some(crate::control::access::property_value(&o, f)), rest, rhs)?;
+                        let changed = crate::control::access::assign_property(&o, f, new);
+                        self.show_model_warnings();
+                        return changed;
                     }
                     if !o.has_prop(f) {
                         return rt(format!("Unrecognized property '{f}' for class '{}'.", o.class.name));
@@ -1671,9 +1763,34 @@ If you want to design a new filter with different specifications, use the design
                     if cur.as_ref().map(crate::containers::is_categorical).unwrap_or(false) {
                         return crate::containers::cat_assign(cur.unwrap(), idx, rhs);
                     }
-                    return indexing::assign(cur, idx, rhs);
+                    let assigned = indexing::assign(cur, idx, rhs);
+                    if matches!(&assigned, Ok(Value::Object(_)) | Err(_)) {
+                        self.show_model_warnings();
+                    }
+                    return assigned;
                 }
                 match cur {
+                    // G(i,j).num = v changes a property of those channels.
+                    Some(Value::Object(o)) if crate::control::class::is_model(&o) => {
+                        let part = crate::control::channels::index(&o, idx)?;
+                        let new = self.apply_assign(Some(part), rest, rhs)?;
+                        let assigned = indexing::assign(Some(Value::Object(o)), idx, new);
+                        self.show_model_warnings();
+                        assigned
+                    }
+                    // h(k).Name = v changes a property of one graphics object.
+                    Some(h) if crate::gfx::is_gfx(&h) => {
+                        let part = crate::gfx::index(self, &h, idx)?;
+                        let n = crate::gfx::ids_of(&part).map_or(0, |ids| ids.len());
+                        if n != 1 {
+                            return rt_id(
+                                "MATLAB:index:expected_one_output_for_assignment",
+                                format!("Assigning to {n} elements using a simple assignment statement is not supported. Consider using comma-separated list assignment."),
+                            );
+                        }
+                        self.apply_assign(Some(part), rest, rhs)?;
+                        Ok(h)
+                    }
                     Some(v @ (Value::Object(_) | Value::Cell(_))) => {
                         if nd::index_plan(&[1, 1], idx).map(|(p, _)| p == vec![0]).unwrap_or(false) {
                             self.apply_assign(Some(v), rest, rhs)
@@ -1917,6 +2034,13 @@ If you want to design a new filter with different specifications, use the design
         out.map(Some)
     }
 
+    /// Shows the warnings that an operation with models of the Control System Toolbox left.
+    pub(crate) fn show_model_warnings(&mut self) {
+        for (text, id) in crate::control::metadata::take_warnings() {
+            self.emit_warning(text, id);
+        }
+    }
+
     /// Prints the warnings an operator raised (only the matrix divisions raise any).
     fn flush_op_warnings(&mut self, op: BinOp) {
         if matches!(op, BinOp::MatLeftDiv | BinOp::MatDiv | BinOp::MatPow) {
@@ -1975,6 +2099,10 @@ If you want to design a new filter with different specifications, use the design
                     return Ok(Value::bool((Rc::ptr_eq(&a.props, &b.props)) == (op == BinOp::Eq)));
                 }
             }
+            let is_model = |v: &Value| matches!(v, Value::Object(o) if crate::control::class::is_model(o));
+            if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) && (is_model(&l) || is_model(&r)) {
+                return crate::control::errors::not_numeric();
+            }
             let cls = if let Value::Object(o) = &l { o.class.name.clone() } else if let Value::Object(o) = &r { o.class.name.clone() } else { String::new() };
             return rt(format!("Undefined function '{name}' for input arguments of type '{cls}'."));
         }
@@ -2019,18 +2147,22 @@ If you want to design a new filter with different specifications, use the design
                 }
                 match base.as_ref() {
                     Expr::Ident(name) if self.get_var(name).is_none() => {
-                        if name == "table" || name == "display" || crate::table_ops::wants_arg_names(name) {
+                        if let Some(r) = self.call_lending(name, args, nargout)? {
+                            return Ok(r);
+                        }
+                        let named = name == "table" || name == "display" || crate::table_ops::wants_arg_names(name) || crate::control::access::set_names_variable(self, name, args);
+                        let argv = self.eval_args(args)?;
+                        // After the arguments, which may be calls that take names too.
+                        if named {
                             self.arg_names = args.iter().map(|a| if let Expr::Ident(n) = a { Some(n.clone()) } else { None }).collect();
                             if name == "display" {
                                 // Only a variable is shown under its name (not `true`, `pi`, ...).
                                 let names = std::mem::take(&mut self.arg_names);
                                 self.arg_names = names.into_iter().map(|n| n.filter(|v| self.get_var(v).is_some())).collect();
                             }
+                        } else if name == "set" {
+                            self.arg_names.clear();
                         }
-                        if let Some(r) = self.call_lending(name, args, nargout)? {
-                            return Ok(r);
-                        }
-                        let argv = self.eval_args(args)?;
                         return self.call_function(name, argv, nargout);
                     }
                     Expr::SuperRef { name, class } => {
@@ -2099,6 +2231,9 @@ If you want to design a new filter with different specifications, use the design
                     return Ok(vec![t.brace(&vals)?]);
                 }
                 let Value::Cell(c) = &bv else {
+                    if matches!(&bv, Value::Object(o) if crate::control::class::is_model(o)) {
+                        return rt_id("MATLAB:cellRefFromNonCell", format!("Brace indexing is not supported for variables of type {}.", bv.class_name()));
+                    }
                     return rt(format!("Brace indexing is not supported for variables of this type ({}).", bv.class_name()));
                 };
                 let idx = self.eval_index_args(args, &c.dims)?;
@@ -2134,6 +2269,9 @@ If you want to design a new filter with different specifications, use the design
                         let k = s.field_index(f).ok_or_else(|| LangError::new(format!("Unrecognized field name \"{f}\"."), 0))?;
                         return Ok(s.elems.iter().map(|e| e[k].clone()).collect());
                     }
+                }
+                if crate::gfx::is_gfx(&bv) {
+                    return crate::gfx::members(self, &bv, f);
                 }
                 if let Value::Object(o) = &bv {
                     if o.class.prop_index(f).is_none() {
@@ -2250,6 +2388,13 @@ If you want to design a new filter with different specifications, use the design
                     let class = o.class.clone();
                     return self.call_method(&f, &class, vec![bv.clone(), Value::Struct(s)], nargout);
                 }
+                // The subscripts of a control model are its outputs and its inputs.
+                if crate::control::class::is_model(o) {
+                    let given = self.eval_raw_args(args, &crate::control::channels::size(o))?;
+                    let part = crate::control::channels::read(o, &given);
+                    self.show_model_warnings();
+                    return Ok(vec![part?]);
+                }
                 let idx = self.eval_index_args(args, &[1, 1])?;
                 Ok(vec![indexing::index(&bv, &idx)?])
             }
@@ -2273,6 +2418,7 @@ If you want to design a new filter with different specifications, use the design
             Value::Object(o) if crate::settings::is_node(&o.class.name) => crate::settings::member(self, v, name),
             Value::Object(o) if o.class.name == crate::decomp::RF_CLASS => crate::decomp::rowfilter_member(o, name),
             Value::Object(o) if crate::sym::units::is_symunit(&o.class.name) => crate::sym::units::member(name),
+            Value::Object(o) if crate::control::class::is_model(o) => Ok(crate::control::access::property_value(o, crate::control::access::property(&o.class.name, name)?)),
             Value::Object(o) => {
                 let Some(i) = o.class.prop_index(name) else {
                     if let Some(v) = o.get(name) {
@@ -2505,6 +2651,14 @@ If you want to design a new filter with different specifications, use the design
     }
 
     fn eval_matrix(&mut self, rows: &[Vec<Expr>]) -> R<Value> {
+        let joined = self.joined_matrix(rows);
+        if matches!(&joined, Ok(Value::Object(_)) | Err(_)) {
+            self.show_model_warnings();
+        }
+        joined
+    }
+
+    fn joined_matrix(&mut self, rows: &[Vec<Expr>]) -> R<Value> {
         let mut row_vals = Vec::with_capacity(rows.len());
         for row in rows {
             let items = self.eval_list(row)?;
@@ -2554,6 +2708,10 @@ If you want to design a new filter with different specifications, use the design
         // Methods of an object argument take precedence over other functions.
         for a in &args {
             if let Value::Object(o) = a {
+                // `set(line,'UserData',G)` is about the line, not about the model G.
+                if name == "set" && crate::control::class::is_model(o) && !std::ptr::eq(a, &args[0]) {
+                    continue;
+                }
                 if let Some(f) = o.class.method(name).cloned() {
                     let class = o.class.clone();
                     return self.call_method(&f, &class, args, nargout);
@@ -2577,7 +2735,10 @@ If you want to design a new filter with different specifications, use the design
                 }
             }
         }
-        if let Some(r) = crate::builtins::call(self, name, args, nargout)? {
+        let result = crate::builtins::call(self, name, args, nargout);
+        // Those of the functions that take any value, like `horzcat` and `setfield`.
+        self.show_model_warnings();
+        if let Some(r) = result? {
             return Ok(r);
         }
         rt(format!("Unrecognized function or variable '{name}'."))

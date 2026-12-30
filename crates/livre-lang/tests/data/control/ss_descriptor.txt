@@ -1,0 +1,360 @@
+=== ss(tf([1 0],1))
+A = [1 0;0 1]
+B = [0;-1]
+C = [1 0]
+D = 0
+E = [0 1;0 0]
+order 2, proper 0
+dcgain 0, at Inf Inf
+=== ss(tf([1 0 0],1))
+A = [1 0 0;0 1 0;0 0 1]
+B = [0;0;-1]
+C = [1 0 0]
+D = 0
+E = [0 1 0;0 0 1;0 0 0]
+order 3, proper 0
+dcgain 0, at Inf Inf
+=== ss(tf([2 3 4],[5 6]))
+A = [1 0 0;0 1 0;0 0 -1.2]
+B = [0;0;1]
+C = [0.40000000000000002 0.59999999999999998 0.80000000000000004]
+D = 0
+E = [0 1 0;0 0 1;0 0 1]
+order 3, proper 0
+dcgain 0.6666666667, at Inf Inf
+=== ss(tf([1 0 0],[1 1]))
+A = [1 0 0;0 1 0;0 0 -1]
+B = [0;0;1]
+C = [1 0 0]
+D = 0
+E = [0 1 0;0 0 1;0 0 1]
+order 3, proper 0
+dcgain 0, at Inf Inf
+=== ss(tf([1 0 0 1],[1 1]))
+A = [1 0 0 0;0 1 0 0;0 0 1 0;0 0 0 -1]
+B = [0;0;0;2]
+C = [0.5 0 0 0.5]
+D = 0
+E = [0 1 0 0;0 0 1 0;0 0 0 1;0 0 0 1]
+order 4, proper 0
+dcgain 1, at Inf Inf
+=== ss(zpk([1 2],3,1))
+A = [3 1.4142135623730951 0;0 1 2;0 0 1]
+B = [0;0;-2]
+C = [0.70710678118654757 0.5 0]
+D = 0
+E = [1 0 0;0 0 1;0 0 0]
+order 3, proper 0
+dcgain -0.6666666667, at Inf Inf
+=== ss(zpk([1 2],3,8))
+A = [3 1.4142135623730951 0;0 1 2;0 0 1]
+B = [0;0;-4]
+C = [2.8284271247461903 2 0]
+D = 0
+E = [1 0 0;0 0 1;0 0 0]
+order 3, proper 0
+dcgain -5.333333333, at Inf Inf
+=== ss(zpk([],[],2))
+A = []
+B = zeros(0,1)
+C = zeros(1,0)
+D = 2
+E = []
+order 0, proper 1
+dcgain 2, at Inf 2
+=== ss(zpk([1 2 3],[],1))
+A = [1 1 0 0;0 1 2 0;0 0 1 3;0 0 0 1]
+B = [0;0;0;-1]
+C = [1 0 0 0]
+D = 0
+E = [0 1 0 0;0 0 1 0;0 0 0 1;0 0 0 0]
+order 4, proper 0
+dcgain -6, at Inf Inf
+=== ss(zpk([1i -1i],-3,1))
+A = [3 0 -1;0 1 0;0 0 1]
+B = [0;0;-1]
+C = [1 0 0]
+D = 0
+E = [-1 1 0;0 0 1;0 0 0]
+order 3, proper 0
+dcgain 0.3333333333, at Inf Inf
+=== ss(tf({[1 0] 1;0 [1 2]},{1 [1 1];1 [1 3]}))
+A = [1 0 0 0;0 1 0 0;0 0 -1 0;0 0 0 -3]
+B = [0 0;-1 0;0 1;0 1]
+C = [1 0 1 0;0 0 0 -1]
+D = [0 0;0 1]
+E = [0 1 0 0;0 0 0 0;0 0 1 0;0 0 0 1]
+order 4, proper 0
+dcgain [0 1;0 0.6666666667], at Inf [Inf Inf;Inf Inf]
+=== ss(tf({[1 0] [1 0]},{1 1}))
+A = [1 0;0 1]
+B = [0 0;0.5 0.5]
+C = [-2 0]
+D = [0 0]
+E = [0 1;0 0]
+order 2, proper 0
+dcgain [0 0], at Inf [Inf Inf]
+=== ss(tf({[1 0];[1 0 0]},{1;1}))
+A = [1 0 0;0 1 0;0 0 1]
+B = [0;0;-1]
+C = [0 1 0;1 0 0]
+D = [0;0]
+E = [0 1 0;0 0 1;0 0 0]
+order 3, proper 0
+dcgain [0;0], at Inf [Inf;Inf]
+=== ss(tf([1 0 0],[1 0.5],0.1))
+A = [1 0 0;0 1 0;0 0 -0.5]
+B = [0;0;1]
+C = [1 0 0]
+D = 0
+E = [0 1 0;0 0 1;0 0 1]
+order 3, proper 0
+dcgain 0.6666666667, at Inf Inf
+=== inv(G)
+A = [-1 2 1;0 -3 1;1 1 0]
+B = [0;0;-1]
+C = [0 0 1]
+D = 0
+E = [1 0 0;0 1 0;0 0 0]
+order 3, proper 0
+dcgain 0.5, at Inf Inf
+=== inv(K)
+A = [-1 1;1 1]
+B = [0;-1]
+C = [0 1]
+D = 0
+E = [1 0;0 0]
+order 2, proper 1
+dcgain 0.5, at Inf 1
+=== inv(inv(G))
+A = [-1 2 1 0;0 -3 1 0;1 1 0 -1;0 0 1 0]
+B = [0;0;0;-1]
+C = [0 0 0 1]
+D = 0
+E = [1 0 0 0;0 1 0 0;0 0 0 0;0 0 0 0]
+order 4, proper 1
+dcgain 2, at Inf 0
+=== inv(ss(2))
+A = []
+B = zeros(0,1)
+C = zeros(1,0)
+D = 0.5
+E = []
+order 0, proper 1
+dcgain 0.5, at Inf 0.5
+=== inv(ss([1 2;2 4]))
+A = []
+B = zeros(0,2)
+C = zeros(2,0)
+D = [NaN NaN;NaN NaN]
+E = []
+order 0, proper 1
+dcgain [Inf Inf;Inf Inf], at Inf [NaN NaN;NaN NaN]
+lastwarn Control:transformation:inv2 | Inverse model is not finite because the specified model is rank deficient.
+=== inv(ss(-1,1,0,0))
+A = []
+B = zeros(0,1)
+C = zeros(1,0)
+D = NaN
+E = []
+order 0, proper 1
+dcgain Inf, at Inf NaN
+lastwarn Control:transformation:inv2 | Inverse model is not finite because the specified model is rank deficient.
+=== inv(ss(-1,[1 1],[1;1],0))
+A = []
+B = zeros(0,2)
+C = zeros(2,0)
+D = [NaN NaN;NaN NaN]
+E = []
+order 0, proper 1
+dcgain [Inf Inf;Inf Inf], at Inf [NaN NaN;NaN NaN]
+lastwarn Control:transformation:inv2 | Inverse model is not finite because the specified model is rank deficient.
+=== inv(ss(-1,1,1,1,0.1))
+A = [-1 1;1 1]
+B = [0;-1]
+C = [0 1]
+D = 0
+E = [1 0;0 0]
+order 2, proper 1
+dcgain 0.6666666667, at Inf 1
+=== G/K
+A = [-1 2 0 1;0 -3 0 1;0 0 -1 1;0 0 1 1]
+B = [0;0;0;-1]
+C = [1 1 0 0]
+D = 0
+E = [1 0 0 0;0 1 0 0;0 0 1 0;0 0 0 0]
+order 4, proper 1
+dcgain 1, at Inf 0
+=== K\G
+A = [-1 1 0 0;1 1 -1 -1;0 0 -1 2;0 0 0 -3]
+B = [0;0;1;1]
+C = [0 1 0 0]
+D = 0
+E = [1 0 0 0;0 0 0 0;0 0 1 0;0 0 0 1]
+order 4, proper 1
+dcgain 1, at Inf 0
+=== K^-1
+A = [-1 1;1 1]
+B = [0;-1]
+C = [0 1]
+D = 0
+E = [1 0;0 0]
+order 2, proper 1
+dcgain 0.5, at Inf 1
+=== K^-2
+A = [-1 1 1;0 -1 1;1 1 1]
+B = [0;0;-1]
+C = [0 0 1]
+D = 0
+E = [1 0 0;0 1 0;0 0 0]
+order 3, proper 1
+dcgain 0.25, at Inf 1
+=== 1/G
+A = [-1 2 1;0 -3 1;1 1 0]
+B = [0;0;-1]
+C = [0 0 1]
+D = 0
+E = [1 0 0;0 1 0;0 0 0]
+order 3, proper 0
+dcgain 0.5, at Inf Inf
+=== 2/K
+A = [-1 1;1 1]
+B = [0;-1]
+C = [0 2]
+D = 0
+E = [1 0;0 0]
+order 2, proper 1
+dcgain 1, at Inf 2
+=== G/ss(0)
+A = []
+B = zeros(0,1)
+C = zeros(1,0)
+D = NaN
+E = []
+order 0, proper 1
+dcgain Inf, at Inf NaN
+lastwarn Control:combination:SingularRightDivision | The model M1/M2 is infinite because M2 is rank deficient to working precision.
+=== G+tf([1 0 0],[1 1])
+A = [-1 2 0 0 0;0 -3 0 0 0;0 0 1 0 0;0 0 0 1 0;0 0 0 0 -1]
+B = [1;1;0;0;1]
+C = [1 1 1 0 0]
+D = 0
+E = [1 0 0 0 0;0 1 0 0 0;0 0 0 1 0;0 0 0 0 1;0 0 0 0 1]
+order 5, proper 0
+dcgain 2, at Inf Inf
+=== G*ss(s)
+A = [-1 2 1 0;0 -3 1 0;0 0 1 0;0 0 0 1]
+B = [0;0;0;-1]
+C = [1 1 0 0]
+D = 0
+E = [1 0 0 0;0 1 0 0;0 0 0 1;0 0 0 0]
+order 4, proper 1
+dcgain 0, at Inf 2
+=== ss(s)^2
+A = [1 0 0 0;0 1 -1 0;0 0 1 0;0 0 0 1]
+B = [0;0;0;-1]
+C = [1 0 0 0]
+D = 0
+E = [0 1 0 0;0 0 0 0;0 0 0 1;0 0 0 0]
+order 4, proper 0
+dcgain 0, at Inf Inf
+=== ss(s)'
+A = [-1 0;0 -1]
+B = [-1;0]
+C = [0 -1]
+D = 0
+E = [0 0;1 0]
+order 2, proper 0
+dcgain 0, at Inf Inf
+=== ss(s).'
+A = [1 0;0 1]
+B = [1;0]
+C = [0 -1]
+D = 0
+E = [0 0;1 0]
+order 2, proper 0
+dcgain 0, at Inf Inf
+=== ss(0,1,1,0,0.1)'
+A = [1 0;0 1]
+B = [1;0]
+C = [0 -1]
+D = 0
+E = [0 0;1 0]
+order 2, proper 0
+dcgain 1, at Inf Inf
+=== ss([0 1;0 0],[0;1],[1 0],2,0.1)'
+A = [1 0 0;0 1 0;0 0 1]
+B = [1;0;0]
+C = [0 0 -1]
+D = 2
+E = [0 0 0;1 0 0;0 1 0]
+order 3, proper 0
+dcgain 3, at Inf Inf
+=== ss([0 0;0 0.5],[1 2;3 4],eye(2),0,0.1)'
+A = [1 0 0 0;0 1 0 0;0 0 1 0;0 0 0 1]
+B = [1 0;0 1;0 0;0 0]
+C = [0 0 -1 0;0 0 0 -1]
+D = [0 0;0 0]
+E = [0 0 0 0;0 0.5 0 0;1 3 0 0;2 4 0 0]
+order 4, proper 0
+dcgain [1 6;2 8], at Inf [Inf Inf;Inf Inf]
+=== ss(0.5,1,1,0,0.1)'
+A = [1 0;0 1]
+B = [1;0]
+C = [0 -1]
+D = 0
+E = [0.5 0;1 0]
+order 2, proper 1
+dcgain 2, at Inf -2
+=== feedback(K,-1)
+A = [-1 0 -1;1 -1 -1;0 -1 -1]
+B = [1;1;0]
+C = [1 0 -1]
+D = 1
+E = [1 0 0;0 0 0;0 0 0]
+order 3, proper 0
+dcgain -2, at Inf Inf
+lastwarn Control:combination:SingularAlgebraicLoop | The closed-loop model may be improper because of singular algebraic loops.
+=== feedback(K,1,1)
+A = [-1 0 1;1 -1 1;0 1 -1]
+B = [1;1;0]
+C = [1 0 1]
+D = 1
+E = [1 0 0;0 0 0;0 0 0]
+order 3, proper 0
+dcgain -2, at Inf Inf
+lastwarn Control:combination:SingularAlgebraicLoop | The closed-loop model may be improper because of singular algebraic loops.
+=== feedback(ss(-1),1)
+A = []
+B = zeros(0,1)
+C = zeros(1,0)
+D = NaN
+E = []
+order 0, proper 1
+dcgain Inf, at Inf NaN
+lastwarn Control:combination:SingularAlgebraicLoop | The closed-loop model may be improper because of singular algebraic loops.
+=== feedback(ss([1 0;0 -1]),eye(2))
+A = []
+B = zeros(0,2)
+C = zeros(2,0)
+D = [NaN NaN;NaN NaN]
+E = []
+order 0, proper 1
+dcgain [Inf Inf;Inf Inf], at Inf [NaN NaN;NaN NaN]
+lastwarn Control:combination:SingularAlgebraicLoop | The closed-loop model may be improper because of singular algebraic loops.
+=== feedback(G,ss(s))
+A = [-1 2 -1 0;0 -3 -1 0;0 0 1 0;-1 -1 0 1]
+B = [1;1;0;0]
+C = [1 1 0 0]
+D = 0
+E = [1 0 0 0;0 1 0 0;0 0 0 1;0 0 0 0]
+order 4, proper 1
+dcgain 2, at Inf 0
+=== feedback(1,ss(s))
+A = [1 0;1 1]
+B = [0;-1]
+C = [-1 0]
+D = 1
+E = [0 1;0 0]
+order 2, proper 1
+dcgain 1, at Inf 0

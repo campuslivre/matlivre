@@ -1,0 +1,257 @@
+{
+  "header": {
+    "release": "2026b",
+    "version": "26.2.0.3468271 (R2026b) Update 2",
+    "computer": "GLNXA64",
+    "recorded": "2026-12-28"
+  },
+  "log": "step G: n=115 tend=5.24989 dt=0.0460517 yend=0.502585 size=[115 1]\nimpulse G: n=127 tend=5.80251 dt=0.0460517 y1=1 yend=-0.00360541\nstep F: n=127 tend=5.80251 dt=0.0460517 yend=0.99698 size=[127 1]\nimpulse F: n=127 tend=5.80251 dt=0.0460517 y1=1 yend=0.00301995\nstep D: n=35 tend=1.7 dt=0.05 yend=1.00117 size=[35 1]\nimpulse D: n=35 tend=1.7 dt=0.05 y1=0 yend=-0.00830443\nstep S: n=219 tend=6.69285 dt=0.0307011 yend=0.665427 size=[219 1]\nimpulse S: n=219 tend=6.69285 dt=0.0307011 y1=0 yend=0.00123975\nstep tf(1,[1 0]): n=90001 tend=900 dt=0.01 yend=900 size=[90001 1]\nimpulse tf(1,[1 0]): n=21 tend=0.2 dt=0.01 y1=1 yend=1\nstep tf(1,[1 -1]): n=1254 tend=57.7028 dt=0.0460517 yend=1.14815e+25 size=[1254 1]\nimpulse tf(1,[1 -1]): n=1254 tend=57.7028 dt=0.0460517 y1=1 yend=1.14815e+25\nstep tf(3): n=50 tend=0.49 dt=0.01 yend=3 size=[50 1]\nimpulse tf(3): n=50 tend=0.49 dt=0.01 y1=0 yend=0\nstep tf(1,[1 0.02 1]): n=1714 tend=538.155 dt=0.314159 yend=1.00284 size=[1714 1]\nimpulse tf(1,[1 0.02 1]): n=1691 tend=530.929 dt=0.314159 y1=0 yend=0.000131278\nstep zpk([],[-1 -100],100): n=127 tend=5.80251 dt=0.0460517 yend=0.99695 size=[127 1]\nimpulse zpk([],[-1 -100],100): n=8465 tend=7.79563 dt=0.000921034 y1=0 yend=0.000415685\nstep tf(1,[1 1001 1000]): n=127 tend=5.80251 dt=0.0460517 yend=0.000996977 size=[127 1]\nimpulse tf(1,[1 1001 1000]): n=66252 tend=6.10194 dt=9.21034e-05 y1=0 yend=2.24076e-06\n\nn2 =\n\n   101\n\n\nys =\n\n         0\n    0.5794\n    0.6908\n    0.4872\n    0.4287\n\n\nyi =\n\n    1.0000\n    0.8496\n   -0.2950\n   -0.3379\n    0.0795\n\n\nyl =\n\n         0\n    0.0054\n    0.0229\n    0.0529\n    0.0946\n    0.1460\n\n\nyd =\n\n         0\n    0.0600\n    0.2036\n    0.3874\n    0.5780\n    0.7520\n    0.8960\n\n\nid =\n\n         0\n    1.2000\n    2.8720\n    3.6763\n    3.8108\n    3.4817\n    2.8783\n\n\nyx =\n\n    1.0000\n    1.3733\n    1.0041\n\n\nx =\n\n    1.0000    2.0000\n    1.3733    0.4463\n    1.0041    0.0996\n\n\ni1 = \n\n  <a href=\"matlab:helpPopup('struct')\" style=\"font-weight:bold\">struct</a> with fields:\n\n         RiseTime: 0.3235\n    TransientTime: 3.3644\n     SettlingTime: 3.3644\n      SettlingMin: 0.4237\n      SettlingMax: 0.7174\n        Overshoot: 43.4844\n       Undershoot: 0\n             Peak: 0.7174\n         PeakTime: 0.8289\n\n\ni2 = \n\n  <a href=\"matlab:helpPopup('struct')\" style=\"font-weight:bold\">struct</a> with fields:\n\n         RiseTime: 0.2500\n    TransientTime: 0.8000\n     SettlingTime: 0.8000\n      SettlingMin: 0.9833\n      SettlingMax: 1.1295\n        Overshoot: 12.9462\n       Undershoot: 0\n             Peak: 1.1295\n         PeakTime: 0.5000\n\n[\bWarning: Simulation did not reach steady state. Please specify YFINAL if this\nsystem is stable and eventually settles.]\b \n[\b> In <a href=\"matlab:matlab.lang.internal.introspective.errorDocCallback('DynamicSystem/stepinfo>localSTEPINFO', '/MATLAB/toolbox/control/ctrlanalysis/@DynamicSystem/stepinfo.m', 40)\" style=\"font-weight:bold\">DynamicSystem/stepinfo>localSTEPINFO</a> (<a href=\"matlab: opentoline('/MATLAB/toolbox/control/ctrlanalysis/@DynamicSystem/stepinfo.m',40,0)\">line 40</a>)\nIn <a href=\"matlab:matlab.lang.internal.introspective.errorDocCallback('DynamicSystem/stepinfo', '/MATLAB/toolbox/control/ctrlanalysis/@DynamicSystem/stepinfo.m', 11)\" style=\"font-weight:bold\">DynamicSystem/stepinfo</a> (<a href=\"matlab: opentoline('/MATLAB/toolbox/control/ctrlanalysis/@DynamicSystem/stepinfo.m',11,0)\">line 11</a>)\nIn <a href=\"matlab:matlab.lang.internal.introspective.errorDocCallback('difftest_run', '/MATLAB Drive/matlivre_testes/difftest_run.m', 15)\" style=\"font-weight:bold\">difftest_run</a> (<a href=\"matlab: opentoline('/MATLAB Drive/matlivre_testes/difftest_run.m',15,0)\">line 15</a>)]\b \n\ni3 = \n\n  <a href=\"matlab:helpPopup('struct')\" style=\"font-weight:bold\">struct</a> with fields:\n\n         RiseTime: NaN\n    TransientTime: NaN\n     SettlingTime: NaN\n      SettlingMin: NaN\n      SettlingMax: NaN\n        Overshoot: NaN\n       Undershoot: NaN\n             Peak: Inf\n         PeakTime: Inf\n\n\ni4 = \n\n  <a href=\"matlab:helpPopup('struct')\" style=\"font-weight:bold\">struct</a> with fields:\n\n         RiseTime: 0.3699\n    TransientTime: 3.0467\n     SettlingTime: 3.0467\n      SettlingMin: 0.4237\n      SettlingMax: 0.7174\n        Overshoot: 43.4844\n       Undershoot: 0\n             Peak: 0.7174\n         PeakTime: 0.8289\n\n\nsm =\n\n    11     2     2\n\n",
+  "error": {
+    "identifier": "",
+    "message": ""
+  },
+  "lastwarn": {
+    "message": "Simulation did not reach steady state. Please specify YFINAL if this system is stable and eventually settles.",
+    "identifier": "Control:analysis:stepinfo2"
+  },
+  "variables": {
+    "id": {
+      "class": "double",
+      "size": [
+        7,
+        1
+      ],
+      "value": {
+        "kind": "numeric",
+        "class": "double",
+        "sparse": false,
+        "size": [
+          7,
+          1
+        ],
+        "real": [
+          "0000000000000000",
+          "3ff3333333333333",
+          "4006f9db22d0e560",
+          "400d691a75cd0bb7",
+          "400e7c8f32378ab1",
+          "400bda9a8049667b",
+          "400706b26bf8769f"
+        ]
+      },
+      "display": "\nid =\n\n         0\n    1.2000\n    2.8720\n    3.6763\n    3.8108\n    3.4817\n    2.8783\n\n"
+    },
+    "n2": {
+      "class": "double",
+      "size": [
+        1,
+        1
+      ],
+      "value": {
+        "kind": "numeric",
+        "class": "double",
+        "sparse": false,
+        "size": [
+          1,
+          1
+        ],
+        "real": [
+          "4059400000000000"
+        ]
+      },
+      "display": "\nn2 =\n\n   101\n\n"
+    },
+    "sm": {
+      "class": "double",
+      "size": [
+        1,
+        3
+      ],
+      "value": {
+        "kind": "numeric",
+        "class": "double",
+        "sparse": false,
+        "size": [
+          1,
+          3
+        ],
+        "real": [
+          "4026000000000000",
+          "4000000000000000",
+          "4000000000000000"
+        ]
+      },
+      "display": "\nsm =\n\n    11     2     2\n\n"
+    },
+    "tx": {
+      "class": "double",
+      "size": [
+        3,
+        1
+      ],
+      "value": {
+        "kind": "numeric",
+        "class": "double",
+        "sparse": false,
+        "size": [
+          3,
+          1
+        ],
+        "real": [
+          "0000000000000000",
+          "3fe0000000000000",
+          "3ff0000000000000"
+        ]
+      },
+      "display": "\ntx =\n\n         0\n    0.5000\n    1.0000\n\n"
+    },
+    "x": {
+      "class": "double",
+      "size": [
+        3,
+        2
+      ],
+      "value": {
+        "kind": "numeric",
+        "class": "double",
+        "sparse": false,
+        "size": [
+          3,
+          2
+        ],
+        "real": [
+          "3ff0000000000000",
+          "3ff5f928e0c9d9d3",
+          "3ff010a137f38c54",
+          "4000000000000000",
+          "3fdc8f861a60d456",
+          "3fb97db02f075488"
+        ]
+      },
+      "display": "\nx =\n\n    1.0000    2.0000\n    1.3733    0.4463\n    1.0041    0.0996\n\n"
+    },
+    "yd": {
+      "class": "double",
+      "size": [
+        7,
+        1
+      ],
+      "value": {
+        "kind": "numeric",
+        "class": "double",
+        "sparse": false,
+        "size": [
+          7,
+          1
+        ],
+        "real": [
+          "0000000000000000",
+          "3faeb851eb851eb8",
+          "3fca0f9096bb98c8",
+          "3fd8cb6c7a7c9de0",
+          "3fe27e9fadafd114",
+          "3fe810be9424e593",
+          "3fecabb01c92ddbe"
+        ]
+      },
+      "display": "\nyd =\n\n         0\n    0.0600\n    0.2036\n    0.3874\n    0.5780\n    0.7520\n    0.8960\n\n"
+    },
+    "yi": {
+      "class": "double",
+      "size": [
+        5,
+        1
+      ],
+      "value": {
+        "kind": "numeric",
+        "class": "double",
+        "sparse": false,
+        "size": [
+          5,
+          1
+        ],
+        "real": [
+          "3ff0000000000000",
+          "3feb2fcefaa4766c",
+          "bfd2e0eb67c286f9",
+          "bfd59f72f76e6107",
+          "3fb45bc375353643"
+        ]
+      },
+      "display": "\nyi =\n\n    1.0000\n    0.8496\n   -0.2950\n   -0.3379\n    0.0795\n\n"
+    },
+    "yl": {
+      "class": "double",
+      "size": [
+        6,
+        1
+      ],
+      "value": {
+        "kind": "numeric",
+        "class": "double",
+        "sparse": false,
+        "size": [
+          6,
+          1
+        ],
+        "real": [
+          "0000000000000000",
+          "3f76382b14abb3a3",
+          "3f976866f1a6a0e9",
+          "3fab101cadb5b051",
+          "3fb8356e76d62033",
+          "3fc2b08dd1e53a82"
+        ]
+      },
+      "display": "\nyl =\n\n         0\n    0.0054\n    0.0229\n    0.0529\n    0.0946\n    0.1460\n\n"
+    },
+    "ys": {
+      "class": "double",
+      "size": [
+        5,
+        1
+      ],
+      "value": {
+        "kind": "numeric",
+        "class": "double",
+        "sparse": false,
+        "size": [
+          5,
+          1
+        ],
+        "real": [
+          "0000000000000000",
+          "3fe28a4e379b77c0",
+          "3fe61aa1d755bccb",
+          "3fdf2db61bb05faf",
+          "3fdb703afb7e9100"
+        ]
+      },
+      "display": "\nys =\n\n         0\n    0.5794\n    0.6908\n    0.4872\n    0.4287\n\n"
+    },
+    "yx": {
+      "class": "double",
+      "size": [
+        3,
+        1
+      ],
+      "value": {
+        "kind": "numeric",
+        "class": "double",
+        "sparse": false,
+        "size": [
+          3,
+          1
+        ],
+        "real": [
+          "3ff0000000000000",
+          "3ff5f928e0c9d9d3",
+          "3ff010a137f38c54"
+        ]
+      },
+      "display": "\nyx =\n\n    1.0000\n    1.3733\n    1.0041\n\n"
+    }
+  },
+  "figures": [],
+  "nfigures": 0
+}

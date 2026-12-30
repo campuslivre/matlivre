@@ -228,3 +228,20 @@ fn subplot_makes_one_axes_per_call() {
     let pos = num(&it, "pos");
     assert!((pos[0] - 0.13).abs() < 1e-9 && (pos[2] - 0.334659).abs() < 1e-6, "{pos:?}");
 }
+
+#[test]
+fn a_property_of_several_objects_is_a_list() {
+    let (it, out) = run(concat!(
+        "l = plot([1 2; 3 5; 4 9]); x = [l.YData]; c = {l.LineWidth}; y = l.YData; [~, z] = l.YData; k = 0;\n",
+        "for q = l', k = [k numel(q.YData)]; end\n",
+        "[l.LineWidth] = deal(2, 3); w = [l.LineWidth]; l(1).LineWidth = 7; v = [l.LineWidth]; n = numel(c);\n",
+    ));
+    assert_eq!(out, Vec::<String>::new());
+    assert_eq!(num(&it, "x"), [1.0, 3.0, 4.0, 2.0, 5.0, 9.0]);
+    assert_eq!((num(&it, "y"), num(&it, "z")), (vec![1.0, 3.0, 4.0], vec![2.0, 5.0, 9.0]));
+    assert_eq!((num(&it, "k"), num(&it, "n")), (vec![0.0, 3.0, 3.0], vec![2.0]));
+    assert_eq!((num(&it, "w"), num(&it, "v")), (vec![2.0, 3.0], vec![7.0, 3.0]));
+    // The transpose of a row is one column, and several objects need several values.
+    let (it, _) = run("l = plot([1 2; 3 5; 4 9]); r = [l(1) l(2)]; n = 0; for q = r.', n = n + 1; end\ntry, l(1:2).Tag = 'x'; catch e, m = e.identifier; end\nt = [l.Tag 'end'];\n");
+    assert_eq!((num(&it, "n"), text(&it, "m"), text(&it, "t")), (vec![1.0], "MATLAB:index:expected_one_output_for_assignment".to_string(), "end".to_string()));
+}

@@ -1,0 +1,20 @@
+{
+  "header": {
+    "release": "2026b",
+    "version": "26.2.0.3468271 (R2026b) Update 2",
+    "computer": "GLNXA64",
+    "recorded": "2026-12-29"
+  },
+  "log": "butterworth 4 0.05, step at 1000 and 5000: zpk 1.00000 1.00000, ss 1.00000 1.00000\nbutterworth 4 0.05, lsim at 5000: 1.00000\nbutterworth 4 0.05, stepinfo of zpk: settling 63, overshoot 10.9098\nbutterworth 4 0.05, stepinfo of ss: settling 63, overshoot 10.9098\nbutterworth 6 0.005, step at 1000 and 5000: zpk 0.99647 1.00000, ss 0.99647 1.00000\nbutterworth 6 0.005, lsim at 5000: 1.00000\nbutterworth 6 0.005, stepinfo of zpk: settling 900, overshoot 14.2518\nbutterworth 6 0.005, stepinfo of ss: settling 900, overshoot 14.2518\nbutterworth 8 0.005, step at 1000 and 5000: zpk 1.02960 1.00000, ss 1.02960 1.00000\nbutterworth 8 0.005, lsim at 5000: 1.00000\nbutterworth 8 0.005, stepinfo of zpk: settling 1025, overshoot 16.3447\nbutterworth 8 0.005, stepinfo of ss: settling 1025, overshoot 16.3447\nslow tail, settling and peak: [NaN 0.96434]\nslow tail, end of step: [506 1.1125 0.96093]\ntail of 0.1, rise and settling: [3.8056 32.189]\ntail of 0.05, rise and settling: [2.7099 18.326]\ntail of 0.04, rise and settling: [2.5822 13.864]\ntail of 0.03, rise and settling: [2.4694 8.3419]\ntail of 0.01, rise and settling: [2.279 4.4145]\nthreshold 0.001: 6.9078\nthreshold 0.0005: NaN\nthreshold 0.0001: NaN\ndamping 0.001: step of 0.3142, rise 1.043, peak time 3.142\ndamping 0.0001: step of 0.921, rise 1.221, peak time 15.66\npoles -0.1 and -1e8, rise: 21.97\npoles -0.1 and -1e10, rise: 21.97\nstep from 1 to 3: [67 1 2.98]\nstep from 10 to 10.5: [6 10 10.461]\nstep from 1 to 1.001: [1 1 1]\nslow discrete model: [9e+05 9e+05]\n",
+  "error": {
+    "identifier": "",
+    "message": ""
+  },
+  "lastwarn": {
+    "message": "",
+    "identifier": ""
+  },
+  "variables": {},
+  "figures": [],
+  "nfigures": 0
+}

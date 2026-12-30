@@ -1,0 +1,20 @@
+{
+  "header": {
+    "release": "2026b",
+    "version": "26.2.0.3468271 (R2026b) Update 2",
+    "computer": "GLNXA64",
+    "recorded": "2026-12-29"
+  },
+  "log": "Control:analysis:AmbiguousTimeSpec | All systems must have the same time units when specifying a time vector or final time.\nControl:analysis:AmbiguousTimeSpec | All systems must have the same time units when specifying a time vector or final time.\nControl:analysis:AmbiguousTimeSpec | All systems must have the same time units when specifying a time vector or final time.\nControl:analysis:AmbiguousFreqSpec | All systems must have the same time units when specifying a frequency range or frequency vector.\nControl:analysis:AmbiguousTimeSpec | All systems must have the same time units when specifying a time vector or final time.\nControl:analysis:AmbiguousFreqSpec | All systems must have the same time units when specifying a frequency range or frequency vector.\nControl:analysis:AmbiguousTimeSpec | All systems must have the same time units when specifying a time vector or final time.\nControl:analysis:AmbiguousFreqSpec | All systems must have the same time units when specifying a frequency range or frequency vector.\nControl:analysis:AmbiguousTimeSpec | All systems must have the same time units when specifying a time vector or final time.\nControl:analysis:AmbiguousFreqSpec | All systems must have the same time units when specifying a frequency range or frequency vector.\nbandwidth in minutes: 0.9976\nstepinfo in minutes: 2.1970 3.9121\nstep in minutes: 127 samples to 5.8025\nstep in minutes at given times: [0 0.3935 0.6321 0.7769 0.8647]\n",
+  "error": {
+    "identifier": "",
+    "message": ""
+  },
+  "lastwarn": {
+    "message": "",
+    "identifier": ""
+  },
+  "variables": {},
+  "figures": [],
+  "nfigures": 0
+}

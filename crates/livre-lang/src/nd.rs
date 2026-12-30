@@ -44,7 +44,7 @@ impl IndexArg {
         IndexArg::List { ix: vec![i], dims: vec![1, 1], from_mask: false }
     }
 
-    fn positions(&self, n: usize) -> Vec<usize> {
+    pub(crate) fn positions(&self, n: usize) -> Vec<usize> {
         match self {
             IndexArg::All => (0..n).collect(),
             IndexArg::List { ix, .. } => ix.clone(),

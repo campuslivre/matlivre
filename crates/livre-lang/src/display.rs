@@ -172,6 +172,22 @@ pub fn size_text(rows: usize, cols: usize) -> String {
     format!("{rows}×{cols}")
 }
 
+/// The rows of a page of a complex matrix. In the command window the minus sign of the real parts
+/// goes in the space between the columns (`sign_between`).
+fn complex_body(m: &Matrix, page: usize, rows: usize, cols: usize, f: NumFormat, sign_between: bool) -> String {
+    let cells: Vec<String> = (0..rows * cols).map(|k| if is_extra(f) { extra_scalar(m, page + k, f) } else { fmt_complex(m.data[page + k], m.im_at(page + k), f) }).collect();
+    let width = |s: &String| if sign_between { s.trim_start_matches('-').len() } else { s.len() };
+    let w = cells.iter().map(width).max().unwrap_or(1) + 3;
+    let mut out = String::new();
+    for r in 0..rows {
+        for c in 0..cols {
+            out.push_str(&format!("{:>w$}", cells[c * rows + r]));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Rows of one 2-D page of a numeric matrix (`page` is the page's data offset).
 fn page_body(m: &Matrix, page: usize, rows: usize, cols: usize, f: NumFormat) -> String {
     let mut out = String::new();
@@ -214,15 +230,7 @@ fn page_body(m: &Matrix, page: usize, rows: usize, cols: usize, f: NumFormat) ->
         return extra_body(m, page, rows, cols, f);
     }
     if m.is_complex() {
-        let cells: Vec<String> = (0..rows * cols).map(|k| if is_extra(f) { extra_scalar(m, page + k, f) } else { fmt_complex(m.data[page + k], m.im_at(page + k), f) }).collect();
-        let w = cells.iter().map(|s| s.len()).max().unwrap_or(1) + 3;
-        for r in 0..rows {
-            for c in 0..cols {
-                out.push_str(&format!("{:>w$}", cells[c * rows + r]));
-            }
-            out.push('\n');
-        }
-        return out;
+        return complex_body(m, page, rows, cols, f, false);
     }
     let finite: Vec<f64> = data.iter().copied().filter(|v| v.is_finite()).collect();
     let all_int = data.iter().all(|&v| is_int(v) || !v.is_finite());
@@ -623,7 +631,10 @@ pub fn display_value_cw(name: &str, v: &Value, f: NumFormat) -> Option<String> {
                     k => block("", format!("  {}\n\n{body}", if m.is_complex() { format!("{} complex", k.name()) } else { k.name().into() })),
                 });
             }
-            let body = matrix_body(m, f, name);
+            let body = match m.kind {
+                Kind::Double if m.is_complex() && !is_extra(f) => complex_body(m, 0, m.rows(), m.cols(), f, true),
+                _ => matrix_body(m, f, name),
+            };
             Some(match m.kind {
                 Kind::Double => block("", body),
                 Kind::Logical | Kind::Char => block("", format!("  {} {} array\n\n{}", ascii(&m.dims), m.kind.name(), body.trim_end_matches('\n'))),

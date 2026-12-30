@@ -396,3 +396,77 @@ t6 = [norm(Q*A*Z - AA) < 1e-12, norm(Q*S*Z - BB) < 1e-12, istriu(AA), istriu(BB)
     check(&it, "t8", 1, 4, &[(1.0, 0.0), (1.0, 0.0), (1.0, 0.0), (1.0, 0.0)]);
     check(&it, "t9", 1, 3, &[(1.0, 0.0), (1.0, 0.0), (1.0, 0.0)]);
 }
+
+/// Runs a script whose assertions hold.
+fn holds(src: &str) {
+    assert_eq!(run(src).1, Vec::<String>::new(), "{src}");
+}
+
+#[test]
+fn eig_of_a_matrix_pencil() {
+    // Recorded from MATLAB R2026b: ascending for a symmetric and a definite matrix, with V'*B*V = I.
+    holds("A = [2 -1;-1 1]; B = [1 0;0 2]; [V,D,W] = eig(A,B);\nassert(norm(eig(A,B)-[0.219223593595585;2.280776406404415]) < 1e-13 && norm(V'*B*V-eye(2)) < 1e-14 && isequal(V,W) && isdiag(D))\nassert(norm(eig(A,B,'qz')-[2.280776406404415;0.219223593595585]) < 1e-13)\n");
+    // The order of LAPACK otherwise, with 1 as the largest |re| + |im| of each vector.
+    holds("A = [1 2 3;4 5 6;7 8 10]; B = [2 0 1;0 1 0;1 0 3]; [V,D] = eig(A,B);\nassert(norm(diag(D)-[8.132;-0.64618;0.11418]) < 1e-4 && norm(max(abs(V))-1) < 1e-14 && norm(A*V-B*V*D) < 1e-12)\n");
+    holds("A = [1 2;-3 4]; B = [1 .5;0 2]; [V,D,W] = eig(A,B);\nassert(imag(D(1,1)) > 0 && norm(max(abs(real(V))+abs(imag(V)))-1) < 1e-14 && norm(A*V-B*V*D) < 1e-13 && norm(W'*A-D*W'*B) < 1e-13)\n");
+    holds("assert(isequal(eig([1 0;0 2],[1 0;0 0]),[1;Inf]) && isequaln(eig([1 0;0 0],[1 0;0 0]),[1;NaN]) && all(isnan(eig([1 NaN;1 1]))))\nassert(isequal(size(eig([],[])),[0 1]) && isa(eig(single([2 1;1 3]),eye(2)),'single'))\n");
+}
+
+#[test]
+fn options_and_left_vectors_of_eig() {
+    holds("G = [1 2;3 4]; [V,D,W] = eig(G,'vector');\nassert(isequal(size(D),[2 1]) && norm(W'*G-diag(D)*W') < 1e-13 && norm(abs(W)-[0.90938 0.56577;0.41597 0.82456]) < 1e-5)\nassert(isdiag(eig(G,'matrix')) && isequal(size(eig(G,'nobalance')),[2 1]))\n");
+    holds("ids = {'unknownArgumentStandard','unknownArgumentGeneralized','unknownArgumentCombinationGeneralized','inputMustBeSameSizeGeneralized','inputMustBeSquareStandard','inputType'};\nf = {@() eig(1,'chol'),@() eig(1,1,'other'),@() eig(1,1,'qz','chol'),@() eig(eye(2),1),@() eig(ones(2,3)),@() eig(true)};\nfor k = 1:numel(f)\n  try, f{k}(); assert(false), catch e, assert(strcmp(e.identifier,['MATLAB:eig:' ids{k}])), end\nend\n");
+}
+
+#[test]
+fn expm_of_entries_of_very_different_sizes() {
+    holds("for a = [1 1e4 1e8 1e12]\n  E = expm([-.8 0;a -1.2]);\n  assert(abs(E(1)/exp(-.8)-1) < 1e-12 && abs(E(2)/(a*(exp(-.8)-exp(-1.2))/.4)-1) < 1e-12 && E(3) == 0)\nend\n");
+    holds("assert(norm(expm([1 1e6;0 1])./[exp(1) 1e6*exp(1);1 exp(1)]-[1 1;0 1]) < 1e-13 && isequal(expm([0 1e10;0 0]),[1 1e10;0 1]))\n");
+    // The same with the arithmetic of larger matrices.
+    holds("A = blkdiag([-.8 0;1e8 -1.2],-eye(8)); E = expm(A);\nassert(abs(E(2,1)/(1e8*(exp(-.8)-exp(-1.2))/.4)-1) < 1e-12 && istril(E))\n");
+}
+
+#[test]
+fn mat2str_of_complex_and_single_values() {
+    holds("assert(strcmp(mat2str([.5-.5i 2]),'[0.5-0.5i 2]') && strcmp(mat2str(complex(NaN,NaN)),'NaN+1i*NaN'))\nassert(strcmp(mat2str(single([1 2])),'[1 2]') && strcmp(mat2str(int8([1 2]),'class'),'int8([1 2])'))\n");
+}
+
+#[test]
+fn eigenvectors_of_pencils_with_repeated_pairs_and_extreme_sizes() {
+    holds("A = [0 1 0 1;-1 0 -1 0;0 0 0 1;0 0 -1 0]; B = eye(4); B(1,3) = 2; [V,D,W] = eig(A,B);\nassert(norm(A*V-B*V*D) < 1e-13 && norm(W'*A-D*W'*B) < 1e-13)\n");
+    holds("[V,D] = eig(zeros(2),[1 2;3 4]); assert(isequal(abs(V),eye(2)) && ~any(D(:)))\n[V,D,W] = eig(eye(3),zeros(3)); assert(isequal(abs(V),eye(3)) && isequal(abs(W),eye(3)) && all(isinf(diag(D))))\n");
+    // A common factor changes nothing.
+    holds("A = [1 2 0;-3 4 1;0 1 5]; B = [1 2 1;0 4 0;0 0 3]; [V,~,W] = eig(A,B);\nfor s = [1e-160 1e-80 1e150], [v,~,w] = eig(s*A,s*B); assert(norm(abs(v)-abs(V)) < 1e-12 && norm(abs(w)-abs(W)) < 1e-12), end\n");
+    holds("n = 25; [V,~] = eig(diag(ones(n-1,1),1),eye(n)); assert(all(isfinite(V(:))))\n");
+}
+
+#[test]
+fn left_eigenvectors_belong_to_their_eigenvalues() {
+    // Multiple eigenvalues without as many vectors.
+    holds("for A = {[3 1 0;-1 1 0;1 2 2],[5 -10 10 -5 1;eye(4,5)]}, a = A{1}; [V,D,W] = eig(a); assert(norm(W'*a-D*W') < 1e-13 && norm(a*V-V*D) < 1e-12), end\n");
+    holds("A = [1 2 3;4 5 6;7 8 10]; [~,D] = eig(A); [~,E,W] = eig(A); assert(norm(D-E) < 1e-13 && norm(W'*A-E*W') < 1e-13)\n");
+    // A complex pencil with a singular B, and the Q of its Schur form.
+    holds("A = [-3 3+3i -1;-3+2i -2-3i -1i;3-2i -3+3i 3]; B = [0 0 0;1 -3 1;1 2 1]; [~,D,W] = eig(A,B); d = diag(D);\nfor k = 2:3, assert(norm(W(:,k)'*A-d(k)*W(:,k)'*B) < 1e-13), end\n[S,T,Q,Z] = qz(A,B); assert(norm(Q*A*Z-S) < 1e-13 && norm(Q*B*Z-T) < 1e-13 && norm(Q*Q'-eye(3)) < 1e-13)\n");
+}
+
+#[test]
+fn expm_of_huge_matrices() {
+    holds("assert(expm(-1e52) == 0 && isequal(expm(diag([-1e52 0])),[0 0;0 1]) && isequal(expm([0 1e292;0 0]),[1 1e292;0 1]) && expm(-1e52*(1+1i)) == 0)\n");
+}
+
+#[test]
+fn norms_of_matrices_that_are_not_finite() {
+    let (it, errors) = run("a = [norm([NaN 1;1 1],1) norm([1 1;NaN 1],inf) norm([1i NaN;1 1]) norm([1i Inf;1 1])];");
+    assert!(errors.is_empty(), "{errors:?}");
+    check(&it, "a", 1, 4, &[(NAN, 0.0), (NAN, 0.0), (NAN, 0.0), (INF, 0.0)]);
+}
+
+#[test]
+fn complex_results_of_arrayfun_and_copies_of_an_empty_array() {
+    let (it, errors) = run("a = arrayfun(@(s) s*2, 1i*[1 2 3]); b = arrayfun(@(k) k*1i^k, 1:2); c = size(repmat(zeros(0,0),[1 1 3])); d = [size(repmat(ones(2,3),0,2)) size(repmat('ab',0,1))];");
+    assert!(errors.is_empty(), "{errors:?}");
+    check(&it, "a", 1, 3, &[(0.0, 2.0), (0.0, 4.0), (0.0, 6.0)]);
+    check(&it, "b", 1, 2, &[(0.0, 1.0), (-2.0, 0.0)]);
+    check(&it, "c", 1, 3, &[(0.0, 0.0), (0.0, 0.0), (3.0, 0.0)]);
+    check(&it, "d", 1, 4, &[(0.0, 0.0), (6.0, 0.0), (0.0, 0.0), (2.0, 0.0)]);
+}
